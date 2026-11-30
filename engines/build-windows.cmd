@@ -24,7 +24,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRANSCRIBE_VULKAN=ON || exi
 cmake --build build --config Release || exit /b 1
 
 cd /d "%ROOT%\NeMo-Speech.cpp"
-cmake --preset vulkan-server -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
-cmake --build --preset vulkan-server || exit /b 1
+rem its own build script; output goes to build-vulkan\
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\build.ps1 -Backend vulkan -Speechlm -Http || exit /b 1
 
 echo Built: %ROOT%\transcribe.cpp\build\bin\transcribe-cli.exe and %ROOT%\NeMo-Speech.cpp\build-vulkan\bin\nemo-speech.exe
