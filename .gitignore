@@ -1,0 +1,5 @@
+eval/raw/
+eval/windows/
+eval/results/
+__pycache__/
+internal/

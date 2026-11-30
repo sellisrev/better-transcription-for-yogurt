@@ -1,0 +1,1721 @@
+From 348f2b0039b0182b61f4253648d8d67c920316c7 Mon Sep 17 00:00:00 2001
+From: sellisrev <3427833+sellisrev@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 14:05:36 +0100
+Subject: [PATCH] Transcript lab: optional extra speech models re-read meetings
+ for a better transcript
+
+Off unless the profile holds transcript-lab.json. When set up, after each
+meeting the speech models listed there (open models run by local engines such
+as transcribe.cpp and NeMo-Speech.cpp, which the person installs) read the
+recording again in stretches of one speaker. A model that reports the language
+goes first; the others are told it, so English/French meetings work stretch by
+stretch. The readings are combined word by word (pivot ROVER, equal votes;
+words matching the meeting's names and terms get one more vote) and the
+combined text replaces the live transcript, shared back over the live lines so
+times, speakers and hidden echoes stay. The live lines are kept; any version
+can be shown again.
+
+Measured on meeting speech: English 21.3% -> 12.0% word errors with
+Qwen3-ASR + Cohere Transcribe + Parakeet v3 (0.19 s compute per s of audio),
+French 14.8% -> 7.0% with Qwen3-ASR + Nemotron 3.5 + Canary 1B v2 (0.30).
+docs/transcript-lab.md has the measurements and the setup.
+
+The transcript panel gets a version picker, Run models / Stop, and a Compare
+view with each model's reading, the disputed words and a Fix that also
+measures each model against the person's own text.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ app/src/main/index.ts                         |   4 +
+ app/src/main/lab/config.ts                    |  64 ++++++
+ app/src/main/lab/engines.ts                   | 134 ++++++++++++
+ app/src/main/lab/index.ts                     | 193 ++++++++++++++++++
+ app/src/main/lab/ipc.ts                       |  57 ++++++
+ app/src/main/lab/labStore.ts                  | 150 ++++++++++++++
+ app/src/main/lab/windows.ts                   |  50 +++++
+ app/src/preload/index.ts                      |  15 ++
+ .../renderer/src/components/Transcript.tsx    |  15 +-
+ .../src/components/TranscriptFind.tsx         |   7 +-
+ .../renderer/src/components/TranscriptLab.css |  18 ++
+ .../renderer/src/components/TranscriptLab.tsx | 139 +++++++++++++
+ app/src/shared/lab.ts                         |  27 +++
+ app/src/shared/labCombine.ts                  | 125 ++++++++++++
+ app/src/shared/types.ts                       |  18 ++
+ app/test/labCombine.test.ts                   |  92 +++++++++
+ app/test/labE2E.test.ts                       |  37 ++++
+ app/test/labRun.test.ts                       | 100 +++++++++
+ app/test/labStore.test.ts                     |  77 +++++++
+ app/test/labWindows.test.ts                   |  34 +++
+ docs/transcript-lab.md                        |  92 +++++++++
+ 21 files changed, 1443 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/main/lab/config.ts
+ create mode 100644 app/src/main/lab/engines.ts
+ create mode 100644 app/src/main/lab/index.ts
+ create mode 100644 app/src/main/lab/ipc.ts
+ create mode 100644 app/src/main/lab/labStore.ts
+ create mode 100644 app/src/main/lab/windows.ts
+ create mode 100644 app/src/renderer/src/components/TranscriptLab.css
+ create mode 100644 app/src/renderer/src/components/TranscriptLab.tsx
+ create mode 100644 app/src/shared/lab.ts
+ create mode 100644 app/src/shared/labCombine.ts
+ create mode 100644 app/test/labCombine.test.ts
+ create mode 100644 app/test/labE2E.test.ts
+ create mode 100644 app/test/labRun.test.ts
+ create mode 100644 app/test/labStore.test.ts
+ create mode 100644 app/test/labWindows.test.ts
+ create mode 100644 docs/transcript-lab.md
+
+diff --git a/app/src/main/index.ts b/app/src/main/index.ts
+index 61c6e09c..ed6449d6 100644
+--- a/app/src/main/index.ts
++++ b/app/src/main/index.ts
+@@ -48,6 +48,7 @@ import { SetupController } from './setup'
+ import { fakeMeasure, measureSpeed, speedClipPath, speedStore } from './asr/speedCheck'
+ import { vadModelPath, whisperServerPath } from './asr/server'
+ import { openStore, type Store } from './store'
++import { hookTranscriptLab } from './lab/ipc'
+ import { calendars, eventIds, matchesEvent, setCalendarSelection, setCalendarOwnEmail, calendarStatus, createHelperRunner, helperPath, killAllHelpers, refreshCalendarStatus, requestCalendarAccess, runHelper, setCalendarLinkSource, systemCalendarStatus, setCalendarSupported, setHelper, upcoming, type CalEvent } from './calendar'
+ import { createCalendarLinks } from './calendarLink'
+ import { getCalendar } from './calendarLink/get'
+@@ -806,6 +807,9 @@ app.whenReady().then(() => {
+     prepared: id => {void savedTranscriptions.start(id)}, changed: () => win?.webContents.send('meetings:changed'),
+   })
+   setup.onState(() => {uploads.resume();savedTranscriptions.resume()})
++  // transcript lab: extra speech models re-read meetings when <userData>/transcript-lab.json sets them up (docs/transcript-lab.md)
++  hookTranscriptLab({ store, userData: userDataDir(), dirOf: (id) => join(userDataDir(), 'meetings', id), exts: audioExts(process.platform, isFake()), windows: () => [win],
++    transcriptChanged: (id) => { void indexer.schedule(); sendWidgetTranscript('transcript:speakers', id); notes.refresh(id) } })
+   onMeetingStart(m => {store.clearTranscriptionState(m.id);savedTranscriptions.pause()})
+   onMeetingStopSaved(() => {uploads.resume();savedTranscriptions.resume()})
+   ipcMain.handle('transcript:run', (e,id:unknown,again:unknown) => {
+diff --git a/app/src/main/lab/config.ts b/app/src/main/lab/config.ts
+new file mode 100644
+index 00000000..32f405c3
+--- /dev/null
++++ b/app/src/main/lab/config.ts
+@@ -0,0 +1,64 @@
++// Transcript lab. Which extra speech models this computer has, from a file of its own.
++import { existsSync, readFileSync } from 'node:fs'
++import { join } from 'node:path'
++
++/** what a model can be told besides the audio: the language, a list of terms, context text */
++export type Takes = 'language' | 'vocabulary' | 'context'
++
++export type LabModel = {
++  id: string
++  label: string
++  engine: 'transcribe' | 'nemo'
++  path: string
++  takes: Takes[]
++  /** the languages it may be used for (ISO 639-1); none: any */
++  languages?: string[]
++  /** how much its words count in the vote, per language, from measurements: 1 - word error rate */
++  weight?: Record<string, number>
++  /** in the combined transcript (else run and shown only) */
++  combine?: boolean
++  /** reports the language it heard (Qwen3-ASR): read first, with the language open, so the others are told it */
++  detects?: boolean
++}
++
++export type LabConfig = {
++  ffmpeg: string
++  engines: { transcribe?: string; nemo?: string }
++  /** languages a meeting can be in; a stretch heard in another one is read in the meeting's main language */
++  languages: string[]
++  /** run on every meeting once its transcript is done */
++  auto: boolean
++  /** how each language's stretches are combined: one mode for all, or one per language; vote where none is said */
++  mode: CombineMode | Record<string, CombineMode>
++  models: LabModel[]
++}
++
++/** a vote word by word, the one reading closest to the rest, or the best weighted model's alone */
++export type CombineMode = 'vote' | 'pick' | 'best'
++export const modeFor = (c: LabConfig, language: string): CombineMode => (typeof c.mode === 'string' ? c.mode : c.mode[language]) ?? 'vote'
++const MODES = ['vote', 'pick', 'best']
++const TAKES = ['language', 'vocabulary', 'context']
++
++export const labFile = (userData: string): string => join(userData, 'transcript-lab.json')
++
++/** The lab's setup, or null when this computer has none (no file: Yogurt works as before). A broken file is an error. */
++export function readLab(file: string): LabConfig | null {
++  if (!existsSync(file)) return null
++  const c = JSON.parse(readFileSync(file, 'utf8')) as Partial<LabConfig>
++  const bad = (why: string) => new Error(`transcript-lab.json: ${why}`)
++  if (!c.ffmpeg || !Array.isArray(c.models) || !c.models.length) throw bad('needs ffmpeg and at least one model')
++  const models = c.models.map((m, i): LabModel => {
++    if (!m || typeof m.id !== 'string' || !m.id || typeof m.path !== 'string') throw bad(`model ${i + 1} needs an id and a path`)
++    if (m.engine !== 'transcribe' && m.engine !== 'nemo') throw bad(`${m.id}: engine is transcribe or nemo`)
++    const takes = (m.takes ?? []).filter((t) => TAKES.includes(t))
++    return { ...m, label: m.label || m.id, takes }
++  })
++  const ids = new Set(models.map((m) => m.id))
++  if (ids.size !== models.length) throw bad('two models have the same id')
++  if (['live', 'combined'].some((x) => ids.has(x))) throw bad('"live" and "combined" are not model ids')
++  const mode = c.mode ?? 'vote'
++  if (![...(typeof mode === 'string' ? [mode] : Object.values(mode))].every((x) => MODES.includes(x))) throw bad('mode is vote, pick or best')
++  const missing = [c.ffmpeg, c.engines?.transcribe, c.engines?.nemo, ...models.map((m) => m.path)].filter((p): p is string => !!p && !existsSync(p))
++  if (missing.length) throw bad(`names files that are not there: ${missing.join(', ')}`)
++  return { ffmpeg: c.ffmpeg, engines: c.engines ?? {}, languages: c.languages?.length ? c.languages : ['en'], auto: c.auto ?? true, mode, models }
++}
+diff --git a/app/src/main/lab/engines.ts b/app/src/main/lab/engines.ts
+new file mode 100644
+index 00000000..078329a5
+--- /dev/null
++++ b/app/src/main/lab/engines.ts
+@@ -0,0 +1,134 @@
++// Transcript lab. Running the extra speech models over a meeting's stretches.
++import { spawn } from 'node:child_process'
++import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
++import { join } from 'node:path'
++import { wavBytes } from '../asr/transcribe'
++import type { LabConfig, LabModel } from './config'
++import type { Window } from './windows'
++
++/** a track's recording as 16 kHz mono samples, read by ffmpeg */
++export function decodeTrack(ffmpeg: string, file: string): Promise<Float32Array> {
++  return new Promise((resolve, reject) => {
++    const p = spawn(ffmpeg, ['-loglevel', 'error', '-i', file, '-f', 's16le', '-ac', '1', '-ar', '16000', '-'], { windowsHide: true })
++    const parts: Buffer[] = []
++    let err = ''
++    p.stdout.on('data', (b: Buffer) => parts.push(b))
++    p.stderr.on('data', (b: Buffer) => { err += b })
++    p.on('error', reject)
++    p.on('close', (code) => {
++      if (code) return reject(new Error(`ffmpeg ${code}: ${err.slice(-500)}`))
++      const b = Buffer.concat(parts), out = new Float32Array(b.length >> 1)
++      for (let i = 0; i < out.length; i++) out[i] = b.readInt16LE(i * 2) / 32768
++      resolve(out)
++    })
++  })
++}
++
++/** a little audio either side of a stretch, so its first and last words are whole */
++export const PAD_MS = 250
++
++/** Each stretch as a wav in dir: <key>.wav (':' made '_'). Returns the path of each, by key. */
++export function writeWindows(dir: string, ws: Window[], audio: Record<Window['track'], Float32Array | undefined>): Map<string, string> {
++  mkdirSync(dir, { recursive: true })
++  const out = new Map<string, string>()
++  for (const w of ws) {
++    const a = audio[w.track]
++    if (!a) continue
++    const from = Math.max(0, Math.round(((w.startMs - PAD_MS) * 16000) / 1000)), to = Math.min(a.length, Math.round(((w.endMs + PAD_MS) * 16000) / 1000))
++    if (to - from < 1600) continue
++    const file = join(dir, `${w.key.replace(':', '_')}.wav`)
++    writeFileSync(file, wavBytes(a.subarray(from, to)))
++    out.set(w.key, file)
++  }
++  return out
++}
++
++/** what a model heard in one stretch; language: the one it reports hearing (models that detect it) */
++export type Heard = { text: string; language?: string }
++
++export type RunOpts = {
++  /** the language of each file (path → ISO code); none: the model finds out */
++  language?: (file: string) => string | undefined
++  vocabulary?: string[]
++  context?: string
++  signal?: AbortSignal
++  /** a line of the engine's own output, for the log */
++  log?: (line: string) => void
++}
++
++function run(bin: string, args: string[], o: RunOpts): Promise<string> {
++  return new Promise((resolve, reject) => {
++    const p = spawn(bin, args, { windowsHide: true, signal: o.signal })
++    let out = '', err = ''
++    p.stdout.on('data', (b: Buffer) => { out += b.toString('utf8') })
++    p.stderr.on('data', (b: Buffer) => { err += b.toString('utf8'); if (err.length > 20_000) err = err.slice(-10_000) })
++    p.on('error', reject)
++    p.on('close', (code) => (code ? reject(new Error(`${bin} exited ${code}: ${err.slice(-800)}`)) : resolve(out)))
++  })
++}
++
++/** Qwen3-ASR's raw text starts "language French<asr_text>" */
++/** language names as the models write them (Qwen3-ASR) and as Yogurt saves a meeting's (whisper) → ISO 639-1 */
++export const LANGUAGE_CODES: Record<string, string> = { english: 'en', french: 'fr', german: 'de', spanish: 'es', italian: 'it', portuguese: 'pt', dutch: 'nl', chinese: 'zh', japanese: 'ja' }
++export function heardLanguage(raw: string | undefined): string | undefined {
++  const m = raw?.match(/^\s*language\s+([A-Za-z]+)\s*<asr_text>/)
++  return m ? LANGUAGE_CODES[m[1].toLowerCase()] ?? m[1].toLowerCase() : undefined
++}
++
++/** transcribe.cpp: one process per language (the model loads once for all of that language's stretches) */
++async function runTranscribe(bin: string, m: LabModel, files: string[], dir: string, o: RunOpts): Promise<Map<string, Heard>> {
++  const groups = new Map<string, string[]>()
++  for (const f of files) {
++    const lang = m.takes.includes('language') ? o.language?.(f) ?? '' : ''
++    groups.set(lang, [...(groups.get(lang) ?? []), f])
++  }
++  const out = new Map<string, Heard>()
++  for (const [lang, group] of groups) {
++    const list = join(dir, `${m.id}-${lang || 'auto'}.list`)
++    writeFileSync(list, group.join('\n') + '\n')
++    const args = ['-q', '-m', m.path, '--backend', 'vulkan', '--batch', list, '--batch-jsonl']
++    if (lang) args.push('-l', lang)
++    if (o.vocabulary?.length && m.takes.includes('vocabulary')) args.push('--vocabulary', o.vocabulary.join(','))
++    if (o.context && m.takes.includes('context')) args.push('--prompt', o.context)
++    const text = await run(bin, args, o)
++    for (const line of text.split(/\r?\n/)) {
++      if (!line.startsWith('{')) continue
++      const j = JSON.parse(line) as { file?: string; text?: string; raw_text?: string; error?: string }
++      if (!j.file) continue
++      if (j.error) { o.log?.(`${m.id}: ${j.file}: ${j.error}`); continue }
++      out.set(norm(j.file), { text: (j.text ?? '').trim(), ...(heardLanguage(j.raw_text) ? { language: heardLanguage(j.raw_text) } : {}) })
++    }
++  }
++  return new Map(files.map((f) => [f, out.get(norm(f)) ?? { text: '' }]))
++}
++
++/** NeMo-Speech (Nemotron): a directory in, a json per file out; the language as a hint, one run per language */
++async function runNemo(bin: string, m: LabModel, files: string[], dir: string, o: RunOpts): Promise<Map<string, Heard>> {
++  const groups = new Map<string, string[]>()
++  for (const f of files) { const lang = o.language?.(f) ?? ''; groups.set(lang, [...(groups.get(lang) ?? []), f]) }
++  const out = new Map<string, Heard>()
++  for (const [lang, group] of groups) {
++    const src = join(dir, `${m.id}-${lang || 'auto'}-in`), dst = join(dir, `${m.id}-${lang || 'auto'}-out`)
++    mkdirSync(src, { recursive: true })
++    group.forEach((f, i) => copyFileSync(f, join(src, `${i}.wav`)))
++    const args = ['transcribe', src, '-m', m.path, '--backend', 'vulkan', '-f', 'json', '--output-dir', dst, '-c', '4', '--force']
++    if (lang) args.push('-l', lang)
++    if (o.context && m.takes.includes('context')) args.push('--instruction', o.context)
++    await run(bin, args, o)
++    group.forEach((f, i) => {
++      const j = join(dst, `${i}.json`)
++      const r = existsSync(j) ? (JSON.parse(readFileSync(j, 'utf8')) as { text?: string; transcript?: string }) : {}
++      out.set(f, { text: (r.text ?? r.transcript ?? '').trim() })
++    })
++  }
++  return out
++}
++
++const norm = (p: string) => p.replace(/\//g, '\\').toLowerCase()
++
++/** One model over the given stretch files: what it heard in each */
++export function runModel(c: LabConfig, m: LabModel, files: string[], dir: string, o: RunOpts): Promise<Map<string, Heard>> {
++  const bin = m.engine === 'nemo' ? c.engines.nemo : c.engines.transcribe
++  if (!bin) throw new Error(`no ${m.engine} engine set in transcript-lab.json for ${m.id}`)
++  return (m.engine === 'nemo' ? runNemo : runTranscribe)(bin, m, files, dir, o)
++}
+diff --git a/app/src/main/lab/index.ts b/app/src/main/lab/index.ts
+new file mode 100644
+index 00000000..1f75258e
+--- /dev/null
++++ b/app/src/main/lab/index.ts
+@@ -0,0 +1,193 @@
++// Transcript lab. After a meeting (or when asked during one), extra speech models read
++// the recording again, stretch by stretch; their readings are kept to compare, and combined into the transcript shown.
++import { mkdirSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { trackFile, type AudioExt } from '../audio'
++import type { Store } from '../store'
++import { meetingWords, respell, whisperPrompt, type MeetingWords } from '../vocab'
++import { combine, pickBest, type Reading } from '../../shared/labCombine'
++import { modeFor, type CombineMode, type LabConfig, type LabModel } from './config'
++import { decodeTrack, LANGUAGE_CODES, runModel, writeWindows, type Heard } from './engines'
++import { createLabStore, type LabStore } from './labStore'
++import type { LabView } from '../../shared/lab'
++import { windowsOf, type Window } from './windows'
++
++
++/** the vocabulary a model is given: names first (most often misheard), then companies, then the person's jargon */
++export const vocabularyOf = (w: MeetingWords): string[] => [...new Set([...w.names.flatMap((n) => [n, ...n.split(/\s+/).filter((x) => x.length > 2)]), ...w.companies, ...(w.jargon ?? [])])].slice(0, 40)
++
++
++/**
++ * Each stretch's language: the one a detecting model heard when it is one of the meeting languages, else the one most
++ * heard in this meeting, else the meeting's saved language, else the first language set up.
++ */
++export function languagesOf(ws: Window[], heard: Map<string, Heard> | undefined, allowed: string[], saved: string | null): Map<string, string> {
++  const counts = new Map<string, number>()
++  for (const w of ws) { const l = heard?.get(w.key)?.language; if (l && allowed.includes(l)) counts.set(l, (counts.get(l) ?? 0) + (w.endMs - w.startMs)) }
++  const main = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? (saved && LANGUAGE_CODES[saved] && allowed.includes(LANGUAGE_CODES[saved]) ? LANGUAGE_CODES[saved] : allowed[0] ?? 'en')
++  return new Map(ws.map((w) => { const l = heard?.get(w.key)?.language; return [w.key, l && allowed.includes(l) ? l : main] }))
++}
++
++/** a model not measured in a language counts for less than any measured one (a measured one is 0.75 to 0.95) */
++export const UNMEASURED = 0.5
++
++/** languages written in the Latin alphabet: a reading of them that is mostly in another one was made up (Qwen writes "la la" sung as ला ला) */
++const LATIN = new Set(['en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'da', 'sv', 'no', 'fi', 'pl', 'cs', 'ro', 'hu', 'tr', 'id', 'vi'])
++export const inScript = (text: string, lang: string): boolean => {
++  if (!LATIN.has(lang)) return true
++  const letters = text.match(/\p{L}/gu) ?? []
++  return letters.length === 0 || letters.filter((c) => /\p{Script=Latin}/u.test(c)).length / letters.length >= 0.5
++}
++
++/** the readings of one stretch that count, each with its weight for that language */
++export function readingsFor(models: LabModel[], key: string, lang: string, got: Map<string, Map<string, Heard>>): Reading[] {
++  return models.filter((m) => m.combine !== false && (!m.languages || m.languages.includes(lang)))
++    .map((m) => ({ model: m.id, text: got.get(m.id)?.get(key)?.text ?? '', weight: m.weight?.[lang] ?? UNMEASURED }))
++    .filter((r) => r.text.trim() && inScript(r.text, lang))
++}
++
++/** One stretch's combined text */
++export function combineOne(rs: Reading[], mode: CombineMode, terms: string[] = []): { text: string; choices: ReturnType<typeof combine>['choices'] } {
++  if (!rs.length) return { text: '', choices: [] }
++  if (mode === 'best') { const r = [...rs].sort((a, b) => (b.weight ?? 1) - (a.weight ?? 1))[0]; return { text: r.text, choices: [] } }
++  if (mode === 'pick') return { text: rs[pickBest(rs)].text, choices: [] }
++  const c = combine(rs, { terms })
++  return { text: c.text, choices: c.choices }
++}
++
++type Deps = {
++  store: Store
++  config: () => LabConfig | null
++  dirOf: (id: string) => string
++  exts: readonly AudioExt[]
++  /** a meeting is being recorded or its live transcript is still being made: an automatic run waits for the graphics card */
++  busy: () => boolean
++  /** this meeting is still being recorded or transcribed live: its lines are not final, the transcript is not replaced yet */
++  live: (id: string) => boolean
++  /** the lab's results or the transcript changed: the window reads them again */
++  changed: (id: string, transcript: boolean) => void
++  log?: (line: string) => void
++}
++
++export function createTranscriptLab(d: Deps) {
++  const lab: LabStore = createLabStore(d.store)
++  const log = d.log ?? ((l: string) => console.log(`lab: ${l}`))
++  const queue: string[] = []
++  let running: string | null = null
++  let abort: AbortController | null = null
++
++  async function runOne(id: string) {
++    const c = d.config()
++    const m = d.store.meeting(id)
++    if (!c || !m) { lab.setStatus(id, { state: 'failed', error: !c ? 'transcript-lab.json is missing or broken (see the log)' : 'the meeting is gone' }); d.changed(id, false); return }
++    const step = (s: string) => { lab.setStatus(id, { state: 'running', step: s }); d.changed(id, false) }
++    const work = join(tmpdir(), 'yogurt-lab', id)
++    abort = new AbortController()
++    const signal = abort.signal
++    try {
++      step('reading the recording')
++      const audio: Record<'me' | 'them', Float32Array | undefined> = { me: undefined, them: undefined }
++      for (const t of ['me', 'them'] as const) { const f = trackFile(d.dirOf(id), t, d.exts); if (f) audio[t] = await decodeTrack(c.ffmpeg, f) }
++      if (!audio.me && !audio.them) throw new Error('the recording is gone')
++      const ws = windowsOf(lab.liveSegments(id))
++      rmSync(work, { recursive: true, force: true }); mkdirSync(work, { recursive: true })
++      const files = writeWindows(work, ws, audio)
++      const keyOf = new Map([...files].map(([k, f]) => [f, k]))
++      const words = meetingWords(m)
++      const vocabulary = vocabularyOf(words), context = whisperPrompt(words)
++      const got = new Map<string, Map<string, Heard>>()
++      const byKey = (heard: Map<string, Heard>) => new Map([...heard].map(([f, h]) => [keyOf.get(f)!, h]))
++
++      // models that say which language they heard go first, the language left open
++      const detectors = c.models.filter((x) => x.detects)
++      for (const x of detectors) {
++        step(`${x.label} (and the language)`)
++        got.set(x.id, byKey(await runModel(c, x, [...files.values()], work, { vocabulary, context, signal, log })))
++      }
++      const langs = languagesOf(ws, detectors.length ? got.get(detectors[0].id) : undefined, c.languages, m.language)
++      for (const x of detectors) lab.saveReadings(id, x.id, got.get(x.id)!)
++      d.changed(id, false)
++
++      for (const x of c.models.filter((y) => !y.detects)) {
++        const mine = [...files].filter(([k]) => !x.languages || x.languages.includes(langs.get(k)!)).map(([, f]) => f)
++        if (!mine.length) continue
++        step(x.label)
++        const heard = byKey(await runModel(c, x, mine, work, { language: (f) => langs.get(keyOf.get(f)!), vocabulary, context, signal, log }))
++        got.set(x.id, heard)
++        lab.saveReadings(id, x.id, heard)
++        d.changed(id, false)
++      }
++
++      step('combining')
++      // the stretches of this run replace the last run's only now: a run that fails or is stopped leaves those as they were
++      lab.saveWindows(id, ws.map((w) => {
++        const lang = langs.get(w.key)!
++        const r = combineOne(readingsFor(c.models, w.key, lang, got), modeFor(c, lang), vocabulary)
++        // a word one letter off a name or term of the meeting takes its spelling, as the live lines do
++        return { ...w, language: lang, combined: respell(r.text, words) || w.texts.join(' '), choices: r.choices }
++      }))
++      lab.setStatus(id, { state: 'done' })
++      // the combined transcript replaces the live one, unless the meeting is still going (a run after it does that) or the
++      // person picked another version since
++      if (!d.live(id) && ['live', 'combined'].includes(lab.status(id).using)) { lab.use(id, 'combined'); d.changed(id, true) }
++      log(`${id}: ${ws.length} stretches, ${got.size} models, combined`)
++    } catch (e) {
++      const msg = signal.aborted ? 'stopped' : e instanceof Error ? e.message : String(e)
++      lab.setStatus(id, { state: 'failed', error: msg })
++      log(`${id}: ${msg}`)
++    } finally {
++      abort = null
++      rmSync(work, { recursive: true, force: true })
++      d.changed(id, false)
++    }
++  }
++
++  async function drain() {
++    if (running) return
++    while (queue.length) {
++      const id = queue.shift()!
++      running = id
++      try { await runOne(id) } finally { running = null }
++    }
++  }
++
++  return {
++    /** a run of every model on the meeting; once done, the combined transcript replaces the live one (after the meeting).
++     * One already running is not enough when more of the meeting was said since: another is queued after it. */
++    run(id: string) {
++      if (!d.config()) return false
++      if (queue.includes(id)) return true
++      queue.push(id)
++      lab.setStatus(id, { state: 'queued' })
++      d.changed(id, false)
++      void drain()
++      return true
++    },
++    /** the meeting's transcript is done: an automatic run, once nothing else needs the graphics card */
++    async finished(id: string) {
++      const c = d.config()
++      if (!c?.auto) return
++      while (d.busy()) await new Promise((r) => setTimeout(r, 15_000))
++      this.run(id)
++    },
++    /** stops the meeting's run, or takes it off the queue */
++    stop(id: string) {
++      const at = queue.indexOf(id)
++      if (at >= 0) { queue.splice(at, 1); lab.setStatus(id, { state: 'failed', error: 'stopped' }); d.changed(id, false) }
++      else if (running === id) abort?.abort()
++    },
++    view: (id: string): LabView => {
++      const c = d.config()
++      return { status: lab.status(id), windows: lab.windows(id), readings: lab.readings(id),
++        models: (c?.models ?? []).map((m) => ({ id: m.id, label: m.label, combine: m.combine !== false })) }
++    },
++    scores: () => lab.scores(),
++    use(id: string, version: string) { lab.use(id, version); d.changed(id, true) },
++    /** the person's own text for a stretch: shown from now on, and the truth the models are measured by */
++    fix(id: string, key: string, text: string | null) { lab.fix(id, key, text); lab.use(id, lab.status(id).using); d.changed(id, true) },
++    enabled: () => { try { return !!d.config() } catch { return false } },
++    store: lab,
++  }
++}
++export type TranscriptLab = ReturnType<typeof createTranscriptLab>
+diff --git a/app/src/main/lab/ipc.ts b/app/src/main/lab/ipc.ts
+new file mode 100644
+index 00000000..cb3fae9f
+--- /dev/null
++++ b/app/src/main/lab/ipc.ts
+@@ -0,0 +1,57 @@
++// Transcript lab, hooked into the app with one call from index.ts.
++import { ipcMain, type BrowserWindow } from 'electron'
++import { recordingFinished } from '../capture'
++import { onMeetingStart, onMeetingStop } from '../meeting'
++import { transcriptFinished, transcribing } from '../asr'
++import { isId } from '../ipcArgs'
++import type { AudioExt } from '../audio'
++import type { Store } from '../store'
++import { labFile, readLab, type LabConfig } from './config'
++import { createTranscriptLab } from './index'
++
++export function hookTranscriptLab(p: {
++  store: Store
++  userData: string
++  dirOf: (id: string) => string
++  exts: readonly AudioExt[]
++  windows: () => Array<BrowserWindow | undefined>
++  /** the transcript changed: search index and notes catch up */
++  transcriptChanged: (id: string) => void
++}) {
++  const file = labFile(p.userData)
++  let cached: { at: number; c: LabConfig | null } | undefined
++  // read again at most every few seconds, so a change to the file counts without a restart
++  const config = () => {
++    if (!cached || Date.now() - cached.at > 5000) {
++      try { cached = { at: Date.now(), c: readLab(file) } } catch (e) { console.error('lab:', e instanceof Error ? e.message : e); cached = { at: Date.now(), c: null } }
++    }
++    return cached.c
++  }
++  // meetings whose lines are still coming: from the start until the live transcript is all saved
++  const going = new Set<string>()
++  const send = (ch: string, ...args: unknown[]) => { for (const w of p.windows()) if (w && !w.isDestroyed()) w.webContents.send(ch, ...args) }
++  const lab = createTranscriptLab({
++    store: p.store, config, dirOf: p.dirOf, exts: p.exts,
++    busy: () => transcribing(),
++    live: (id) => going.has(id),
++    // the window reads every line again on lab:changed (lines can go away, which transcript:speakers does not handle)
++    changed: (id, transcript) => { send('lab:changed', id, transcript); if (transcript) p.transcriptChanged(id) },
++  })
++  onMeetingStart((m) => { going.add(m.id) })
++  onMeetingStop((m) => {
++    void Promise.all([recordingFinished(m.id), transcriptFinished(m.id)])
++      .then(() => { going.delete(m.id); return lab.finished(m.id) })
++      .catch((e) => { going.delete(m.id); console.error('lab:', e) })
++  })
++
++  ipcMain.handle('lab:enabled', () => lab.enabled())
++  ipcMain.handle('lab:view', (_e, id: unknown) => (isId(id) ? lab.view(id) : null))
++  ipcMain.handle('lab:run', (_e, id: unknown) => (isId(id) ? lab.run(id) : false))
++  ipcMain.handle('lab:stop', (_e, id: unknown) => { if (isId(id)) lab.stop(id) })
++  ipcMain.handle('lab:use', (_e, id: unknown, version: unknown) => { if (isId(id) && typeof version === 'string' && version.length < 100) lab.use(id, version) })
++  ipcMain.handle('lab:fix', (_e, id: unknown, key: unknown, text: unknown) => {
++    if (isId(id) && typeof key === 'string' && key.length < 64 && (text === null || (typeof text === 'string' && text.length < 20_000))) lab.fix(id, key, text)
++  })
++  ipcMain.handle('lab:scores', () => lab.scores())
++  return lab
++}
+diff --git a/app/src/main/lab/labStore.ts b/app/src/main/lab/labStore.ts
+new file mode 100644
+index 00000000..cc3727a9
+--- /dev/null
++++ b/app/src/main/lab/labStore.ts
+@@ -0,0 +1,150 @@
++// Transcript lab. What each model heard, the combined transcript, the person's fixes.
++import type { DatabaseSync } from 'node:sqlite'
++import type { Segment, Store } from '../store'
++import type { LabChoice as Choice, LabScores, LabStatus, LabWindow } from '../../shared/lab'
++import { distance, words } from '../../shared/labCombine'
++import { splitBack, type Window } from './windows'
++
++type Row = Record<string, unknown>
++const LIVE = 'live'
++
++/** The lab's tables, in Yogurt's own database (a meeting's rows go with it) */
++export function createLabStore(store: Pick<Store, 'db' | 'segments' | 'addSegments' | 'deleteSegments'>) {
++  const db: DatabaseSync = store.db
++  db.exec(`
++    CREATE TABLE IF NOT EXISTS lab_windows (
++      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, key TEXT NOT NULL, track TEXT NOT NULL, speaker TEXT,
++      start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, segment_ids TEXT NOT NULL, texts TEXT NOT NULL, language TEXT,
++      combined TEXT, choices TEXT NOT NULL DEFAULT '[]', fixed TEXT, PRIMARY KEY (meeting_id, key));
++    CREATE TABLE IF NOT EXISTS lab_readings (
++      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, key TEXT NOT NULL, model TEXT NOT NULL, text TEXT NOT NULL,
++      language TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (meeting_id, key, model));
++    CREATE TABLE IF NOT EXISTS lab_state (
++      meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE, state TEXT NOT NULL, step TEXT, error TEXT,
++      shown TEXT NOT NULL DEFAULT 'live', updated_at INTEGER NOT NULL);
++    -- the live lines as they were, for going back: one row per line the lab changed or removed
++    CREATE TABLE IF NOT EXISTS lab_live (
++      meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, segment_id INTEGER NOT NULL, line TEXT NOT NULL,
++      PRIMARY KEY (meeting_id, segment_id));`)
++
++  const status = (id: string): LabStatus => {
++    const r = db.prepare('SELECT * FROM lab_state WHERE meeting_id = ?').get(id) as Row | undefined
++    return r ? { state: r.state as LabStatus['state'], ...(r.step ? { step: String(r.step) } : {}), ...(r.error ? { error: String(r.error) } : {}), updatedAt: Number(r.updated_at), using: String(r.shown) } : { state: 'none', using: LIVE }
++  }
++  const setStatus = (id: string, s: Partial<LabStatus>) => {
++    const cur = status(id)
++    const next = { ...cur, ...s }
++    db.prepare(`INSERT INTO lab_state (meeting_id, state, step, error, shown, updated_at) VALUES (?, ?, ?, ?, ?, ?)
++      ON CONFLICT(meeting_id) DO UPDATE SET state = excluded.state, step = excluded.step, error = excluded.error, shown = excluded.shown, updated_at = excluded.updated_at`)
++      .run(id, next.state, s.step ?? null, s.error ?? null, next.using, Date.now())
++  }
++
++  /** a new run's stretches replace the old ones, in one go; the person's fixes stay with the stretches that are still there */
++  const saveWindows = (id: string, ws: Array<Window & { language: string | null; combined?: string | null; choices?: Choice[] }>) => {
++    const fixed = new Map((db.prepare('SELECT key, fixed FROM lab_windows WHERE meeting_id = ? AND fixed IS NOT NULL').all(id) as Row[]).map((r) => [String(r.key), String(r.fixed)]))
++    db.exec('BEGIN')
++    try {
++      db.prepare('DELETE FROM lab_windows WHERE meeting_id = ?').run(id)
++      const ins = db.prepare('INSERT INTO lab_windows (meeting_id, key, track, speaker, start_ms, end_ms, segment_ids, texts, language, combined, choices, fixed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
++      for (const w of ws) ins.run(id, w.key, w.track, w.speaker, w.startMs, w.endMs, JSON.stringify(w.segmentIds), JSON.stringify(w.texts), w.language, w.combined ?? null, JSON.stringify(w.choices ?? []), fixed.get(w.key) ?? null)
++      db.exec('COMMIT')
++    } catch (e) { db.exec('ROLLBACK'); throw e }
++  }
++  const saveReadings = (id: string, model: string, heard: Map<string, { text: string; language?: string }>) => {
++    const up = db.prepare('INSERT OR REPLACE INTO lab_readings (meeting_id, key, model, text, language, created_at) VALUES (?, ?, ?, ?, ?, ?)')
++    db.exec('BEGIN')
++    try { for (const [key, h] of heard) up.run(id, key, model, h.text, h.language ?? null, Date.now()); db.exec('COMMIT') } catch (e) { db.exec('ROLLBACK'); throw e }
++  }
++  const saveCombined = (id: string, key: string, text: string, choices: Choice[]) =>
++    db.prepare('UPDATE lab_windows SET combined = ?, choices = ? WHERE meeting_id = ? AND key = ?').run(text, JSON.stringify(choices), id, key)
++  const fix = (id: string, key: string, text: string | null) =>
++    db.prepare('UPDATE lab_windows SET fixed = ? WHERE meeting_id = ? AND key = ?').run(text, id, key)
++
++  const windows = (id: string): LabWindow[] => (db.prepare('SELECT * FROM lab_windows WHERE meeting_id = ? ORDER BY start_ms').all(id) as Row[]).map((r) => ({
++    key: String(r.key), track: r.track as Segment['track'], speaker: r.speaker == null ? null : String(r.speaker), startMs: Number(r.start_ms), endMs: Number(r.end_ms),
++    segmentIds: JSON.parse(String(r.segment_ids)), texts: JSON.parse(String(r.texts)), language: r.language == null ? null : String(r.language),
++    combined: r.combined == null ? null : String(r.combined), choices: JSON.parse(String(r.choices)), fixed: r.fixed == null ? null : String(r.fixed),
++  }))
++  const readings = (id: string): Record<string, Record<string, string>> => {
++    const out: Record<string, Record<string, string>> = {}
++    for (const r of db.prepare('SELECT key, model, text FROM lab_readings WHERE meeting_id = ?').all(id) as Row[]) (out[String(r.model)] ??= {})[String(r.key)] = String(r.text)
++    return out
++  }
++
++  /** the text of each stretch in a version: live, combined, or a model's (the person's fix wins over all of them) */
++  const textOf = (w: LabWindow, version: string, rs: Record<string, Record<string, string>>): string =>
++    w.fixed ?? (version === LIVE ? w.texts.join(' ') : version === 'combined' ? w.combined ?? w.texts.join(' ') : rs[version]?.[w.key] ?? w.texts.join(' '))
++
++  /**
++   * The transcript shows a version: each stretch's text shared out over its live lines (times, speakers, echoes stay).
++   * The live lines are kept the first time, so going back to live puts them back as they were, removed ones too.
++   */
++  const use = (id: string, version: string) => {
++    const ws = windows(id), rs = readings(id)
++    const kept = new Map((db.prepare('SELECT segment_id, line FROM lab_live WHERE meeting_id = ?').all(id) as Row[]).map((r) => [Number(r.segment_id), { ...(JSON.parse(String(r.line)) as Segment), id: Number(r.segment_id) }]))
++    const now = new Map(store.segments(id, { hidden: true }).map((s) => [s.id, s]))
++    const keep = db.prepare('INSERT OR IGNORE INTO lab_live (meeting_id, segment_id, line) VALUES (?, ?, ?)')
++    const setText = db.prepare('UPDATE segments SET text = ? WHERE id = ?')
++    const gone: number[] = [], back: Segment[] = []
++    db.exec('BEGIN')
++    try {
++      for (const w of ws) {
++        const lines = w.segmentIds.map((sid) => now.get(sid) ?? kept.get(sid)).filter((s): s is Segment => !!s)
++        if (lines.length !== w.segmentIds.length) continue
++        const live = lines.map((s) => kept.get(s.id)?.text ?? s.text)
++        const parts = version === LIVE && !w.fixed ? live : splitBack(textOf(w, version, rs), live)
++        lines.forEach((s, i) => {
++          if (!kept.has(s.id)) { keep.run(id, s.id, JSON.stringify(s)); kept.set(s.id, s) }
++          const there = now.has(s.id)
++          if (parts[i]) { if (there) setText.run(parts[i], s.id); else back.push({ ...s, text: parts[i] }) }
++          else if (there) gone.push(s.id)
++        })
++      }
++      db.exec('COMMIT')
++    } catch (e) { db.exec('ROLLBACK'); throw e }
++    if (gone.length) store.deleteSegments(gone)
++    if (back.length) {
++      // lines put back get new ids: the kept copies and the stretches follow them
++      store.addSegments(back.map(({ id: _id, ...s }) => s as Omit<Segment, 'id'>))
++      const fresh = store.segments(id, { hidden: true }).filter((s) => !now.has(s.id))
++      const moved = new Map<number, number>()
++      for (const b of back) {
++        const n = fresh.find((s) => s.track === b.track && s.startMs === b.startMs && s.endMs === b.endMs && ![...moved.values()].includes(s.id))
++        if (!n) continue
++        moved.set(b.id, n.id)
++        db.prepare('UPDATE lab_live SET segment_id = ? WHERE meeting_id = ? AND segment_id = ?').run(n.id, id, b.id)
++      }
++      // each stretch rewritten once, with every line of it that moved
++      for (const w of ws.filter((x) => x.segmentIds.some((s) => moved.has(s))))
++        db.prepare('UPDATE lab_windows SET segment_ids = ? WHERE meeting_id = ? AND key = ?').run(JSON.stringify(w.segmentIds.map((x) => moved.get(x) ?? x)), id, w.key)
++    }
++    setStatus(id, { using: version })
++  }
++
++  /** the stretches as they were live, for a new run: from the kept copies where the lab changed them */
++  const liveSegments = (id: string): Segment[] => {
++    const kept = new Map((db.prepare('SELECT segment_id, line FROM lab_live WHERE meeting_id = ?').all(id) as Row[]).map((r) => [Number(r.segment_id), { ...(JSON.parse(String(r.line)) as Segment), id: Number(r.segment_id) }]))
++    const now = store.segments(id, { hidden: true })
++    const have = new Set(now.map((s) => s.id))
++    return [...now.map((s) => ({ ...s, text: kept.get(s.id)?.text ?? s.text })), ...[...kept.values()].filter((s) => !have.has(s.id))]
++  }
++
++  /** every version's word errors against the person's fixes, over all meetings */
++  const scores = (): LabScores => {
++    const out: LabScores = {}
++    const add = (v: string, fixed: string, text: string) => {
++      const ref = words(fixed), s = (out[v] ??= { errors: 0, words: 0 })
++      s.errors += distance(ref, words(text)); s.words += ref.length
++    }
++    for (const r of db.prepare('SELECT meeting_id, key, texts, combined, fixed FROM lab_windows WHERE fixed IS NOT NULL').all() as Row[]) {
++      const fixed = String(r.fixed)
++      add('live', fixed, (JSON.parse(String(r.texts)) as string[]).join(' '))
++      if (r.combined != null) add('combined', fixed, String(r.combined))
++      for (const x of db.prepare('SELECT model, text FROM lab_readings WHERE meeting_id = ? AND key = ?').all(String(r.meeting_id), String(r.key)) as Row[]) add(String(x.model), fixed, String(x.text))
++    }
++    return out
++  }
++
++  return { status, setStatus, saveWindows, saveReadings, saveCombined, fix, windows, readings, use, liveSegments, textOf, scores }
++}
++export type LabStore = ReturnType<typeof createLabStore>
+diff --git a/app/src/main/lab/windows.ts b/app/src/main/lab/windows.ts
+new file mode 100644
+index 00000000..cc0abbb4
+--- /dev/null
++++ b/app/src/main/lab/windows.ts
+@@ -0,0 +1,50 @@
++// Transcript lab. What the extra models read: the meeting in stretches of one speaker.
++import type { Segment } from '../store'
++import { align, words } from '../../shared/labCombine'
++
++/**
++ * A stretch of one speaker on one track, made of consecutive saved lines: every model reads the same stretches, so their
++ * readings line up, and long enough (up to 30 s) that a model hears whole sentences. key: stable across runs.
++ */
++export type Window = { key: string; track: Segment['track']; speaker: string | null; startMs: number; endMs: number; segmentIds: number[]; texts: string[] }
++
++export const MAX_WINDOW_MS = 30_000
++/** a pause this long between two lines starts a new stretch */
++export const GAP_MS = 2_000
++
++/** The stretches of a meeting's shown lines (hidden echo lines are left as they are) */
++export function windowsOf(segs: Segment[], o: { maxMs?: number; gapMs?: number } = {}): Window[] {
++  const maxMs = o.maxMs ?? MAX_WINDOW_MS, gapMs = o.gapMs ?? GAP_MS
++  const out: Window[] = []
++  for (const track of ['me', 'them'] as const) {
++    let cur: Window | undefined
++    for (const s of segs.filter((x) => x.track === track && !x.hidden).sort((a, b) => a.startMs - b.startMs || a.id - b.id)) {
++      const fits = cur && cur.speaker === s.speaker && s.startMs - cur.endMs <= gapMs && Math.max(s.endMs, cur.endMs) - cur.startMs <= maxMs
++      if (!fits) {
++        if (cur) out.push(cur)
++        cur = { key: `${track}:${s.startMs}`, track, speaker: s.speaker, startMs: s.startMs, endMs: s.endMs, segmentIds: [], texts: [] }
++      }
++      cur!.segmentIds.push(s.id); cur!.texts.push(s.text); cur!.endMs = Math.max(cur!.endMs, s.endMs)
++    }
++    if (cur) out.push(cur)
++  }
++  return out.sort((a, b) => a.startMs - b.startMs)
++}
++
++/**
++ * A stretch's new text, shared out over its lines as the live text was: each new word goes to the line its live
++ * counterpart was in, a word the live reading did not have to the line of the word before it. A line can end up empty.
++ */
++export function splitBack(text: string, liveTexts: string[]): string[] {
++  const live: string[] = [], lineOf: number[] = []
++  liveTexts.forEach((t, i) => { for (const w of words(t)) { live.push(w); lineOf.push(i) } })
++  const next = words(text)
++  const out: string[][] = liveTexts.map(() => [])
++  if (!live.length) { out[0]?.push(...next); return out.map((l) => l.join(' ')) }
++  let line = 0
++  for (const [x, y] of align(live, next)) {
++    if (x !== null) line = lineOf[x]
++    if (y !== null) out[line].push(next[y])
++  }
++  return out.map((l) => l.join(' '))
++}
+diff --git a/app/src/preload/index.ts b/app/src/preload/index.ts
+index dd9cdd4c..5bfb8f1f 100644
+--- a/app/src/preload/index.ts
++++ b/app/src/preload/index.ts
+@@ -117,6 +117,21 @@ const api: YogurtApi = {
+       return () => { ipcRenderer.removeListener('transcript:partial', on) }
+     },
+   },
++  // Transcript lab
++  lab: {
++    enabled: () => ipcRenderer.invoke('lab:enabled'),
++    view: (id) => ipcRenderer.invoke('lab:view', id),
++    run: (id) => ipcRenderer.invoke('lab:run', id),
++    stop: (id) => ipcRenderer.invoke('lab:stop', id),
++    use: (id, version) => ipcRenderer.invoke('lab:use', id, version),
++    fix: (id, key, text) => ipcRenderer.invoke('lab:fix', id, key, text),
++    scores: () => ipcRenderer.invoke('lab:scores'),
++    onChanged: (cb) => {
++      const on = (_e: unknown, id: string, transcript: boolean) => cb(id, transcript)
++      ipcRenderer.on('lab:changed', on)
++      return () => { ipcRenderer.removeListener('lab:changed', on) }
++    },
++  },
+   notes: {
+     get: (id) => ipcRenderer.invoke('notes:get', id),
+     setMine: (id, md, revision) => ipcRenderer.invoke('notes:set-mine', id, md, revision),
+diff --git a/app/src/renderer/src/components/Transcript.tsx b/app/src/renderer/src/components/Transcript.tsx
+index 6e3d38fe..cbbbaf6b 100644
+--- a/app/src/renderer/src/components/Transcript.tsx
++++ b/app/src/renderer/src/components/Transcript.tsx
+@@ -19,6 +19,7 @@ import { rememberedScroll, useScrollMemory } from '../useScrollMemory'
+ import { followGlide, scrollBehavior } from '../motion'
+ import { followTarget, inView } from '../../../shared/follow'
+ import { afterFinal, joinWords } from '../../../shared/liveWords'
++import { LabBar, LabCompare, useLab } from './TranscriptLab'
+ 
+ type Line = Omit<Segment, 'id'> & { id?: number; previous?:boolean }
+ const key = (l: { track: string; startMs: number }) => `${l.track}:${l.startMs}`
+@@ -83,7 +84,9 @@ function useLines(id: string,replacing:boolean) {
+       if (draftRef.current.length) setLines(draftRef.current)
+       load(true)
+     })
+-    return () => { active = false; off(); offSpeakers();offReplaced?.() }
++    // the transcript lab put another version in: every line is read again (lines can disappear)
++    const offLab = window.yogurt.lab.onChanged((m, transcript) => { if (m === id && transcript) load(true) })
++    return () => { active = false; off(); offSpeakers();offReplaced?.(); offLab() }
+   }, [id])
+   return { lines, draft, live, loaded, failed, retry }
+ }
+@@ -395,10 +398,16 @@ export function Transcript({ id, notice, processing=false, replacing=false, reco
+   const noticeContent = notice && <TranscriptionNotice notice={notice} centered={empty} hasLines={timeline.length > 0} />
+   const Surface = inline ? 'section' : 'aside'
+ 
++  // transcript lab: its hooks come after the component's own, so theirs keep upstream's order
++  const lab = useLab(id)
++  const [comparing, setComparing] = useState(false)
++  useEffect(() => { setComparing(false) }, [id])
+   return (
+     <Surface style={{ '--playback-inset': `${playbackInset}px` } as CSSProperties} data-testid="transcript-panel" aria-label={t('Transcript')} onKeyDown={(e) => { if (!inline && e.key === 'Escape') { e.stopPropagation(); onClose?.() } }}
+       className={inline ? 'transcript-inline' : 'chat-in pointer-events-auto absolute inset-x-0 bottom-1 z-20 mx-auto flex h-[min(44vh,480px)] w-[min(720px,calc(100%-48px))] flex-col rounded-xl border border-line bg-float shadow-[var(--shadow)]'}>
+-      <TranscriptFind key={id} lines={lines} list={list} active={active} playbackInset={playbackInset} beforeScroll={() => visibility.current?.programmatic()} onFinding={find} toolbar={toolbar} onClose={!inline ? onClose : undefined} />
++      <TranscriptFind key={id} lines={lines} list={list} active={active} playbackInset={playbackInset} beforeScroll={() => visibility.current?.programmatic()} onFinding={find} toolbar={toolbar} onClose={!inline ? onClose : undefined}
++        extra={lab.enabled && <LabBar id={id} view={lab.view} comparing={comparing} onCompare={setComparing} />} />
++      {comparing && lab.view ? <LabCompare id={id} view={lab.view} /> :
+       <div className="transcript-scroll-wrap relative flex min-h-0 flex-1 flex-col">
+         <ScrollFade enabled={active && loaded}><ol id="transcript-lines" data-loaded={loaded} data-loading-phase={loadingPhase} data-testid="transcript" data-replacing={replacing&&processing} ref={list} onScroll={onScroll} onWheel={theirs} onTouchStart={theirs} onPointerDown={theirs} onKeyDownCapture={theirs} onKeyDown={onKeyDown} className="loading-content transcript-loading-content flex flex-1 flex-col gap-2 overflow-y-auto px-4 pb-4 pt-2 text-sm leading-[1.55]">
+           {!empty && noticeContent && <li className="transcription-notice-slot">{noticeContent}</li>}
+@@ -454,7 +463,7 @@ export function Transcript({ id, notice, processing=false, replacing=false, reco
+             <ArrowDown size={12} aria-hidden="true" className="follow-arrow" data-up={away === 'up'} />{t('Back to playing')}
+           </button>
+         )}
+-      </div>
++      </div>}
+       {active && playable && <div ref={playbackDock} className="transcript-player-dock"><Player ref={player} id={id} tracks={tracks} openTranscript={drawn.runs.length ? () => {
+         const row = rowOf(drawn.runs[0].k)
+         visibility.current?.programmatic()
+diff --git a/app/src/renderer/src/components/TranscriptFind.tsx b/app/src/renderer/src/components/TranscriptFind.tsx
+index e772c1d4..5b461c22 100644
+--- a/app/src/renderer/src/components/TranscriptFind.tsx
++++ b/app/src/renderer/src/components/TranscriptFind.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
++import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+ import { createPortal } from 'react-dom'
+ import { ChevronDown, ChevronUp, Search, X } from './Icons'
+ import { t } from '../../../shared/i18n'
+@@ -18,10 +18,12 @@ type Props = {
+   onFinding: (finding: boolean) => void
+   toolbar?: HTMLElement | null
+   onClose?: () => void
++  /** local patch: the transcript lab's controls, before the close button */
++  extra?: ReactNode
+ }
+ 
+ /** Search owns its state and paints native text ranges; keystrokes never redraw the transcript. */
+-export function TranscriptFind({ lines, list, active, playbackInset, beforeScroll, onFinding, toolbar, onClose }: Props) {
++export function TranscriptFind({ lines, list, active, playbackInset, beforeScroll, onFinding, toolbar, onClose, extra }: Props) {
+   useLanguage()
+   const countId = useId(), fieldId = useId()
+   const [open, setOpen] = useState(false), [query, setQuery] = useState('')
+@@ -146,6 +148,7 @@ export function TranscriptFind({ lines, list, active, playbackInset, beforeScrol
+       </div>
+     </div>
+   </div>
++    {extra}
+     {onClose && <div className="transcript-actions"><button data-testid="transcript-close" onClick={onClose} aria-label={t('Hide transcript')} title={t('Hide transcript')} className="ghost-btn workspace-icon"><ChevronDown size={15} aria-hidden="true" /></button></div>}
+   </div>
+   return active ? toolbar ? createPortal(control, toolbar) : control : null
+diff --git a/app/src/renderer/src/components/TranscriptLab.css b/app/src/renderer/src/components/TranscriptLab.css
+new file mode 100644
+index 00000000..a179410b
+--- /dev/null
++++ b/app/src/renderer/src/components/TranscriptLab.css
+@@ -0,0 +1,18 @@
++/* Transcript lab */
++.lab-bar { display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;justify-content:flex-end; }
++.lab-select { height:28px;max-width:220px;border:1px solid var(--line);border-radius:6px;background:var(--control);color:var(--ink);font-size:12px;padding:0 6px; }
++.lab-status { font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0; }
++.lab-stretch { border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--bg); }
++.lab-stretch-head { display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted); }
++.lab-time { font-variant-numeric:tabular-nums; }
++.lab-who { color:var(--heading);font-weight:500; }
++.lab-lang { text-transform:uppercase;font-size:10px;letter-spacing:.04em;border:1px solid var(--line);border-radius:4px;padding:0 4px; }
++.lab-fixed { display:inline-flex;align-items:center;gap:3px;color:var(--status-live); }
++.lab-text { margin:4px 0 0;color:var(--ink); }
++.lab-disputed { background:var(--accent-soft);color:inherit;border-radius:3px;padding:0 1px;cursor:help; }
++.lab-diff { background:color-mix(in srgb,var(--danger) 18%,transparent);color:inherit;border-radius:3px;padding:0 1px; }
++.lab-edit textarea { width:100%;margin-top:6px;border:1px solid var(--accent);border-radius:6px;background:var(--control);color:var(--ink);padding:6px 8px;font:inherit;resize:vertical; }
++.lab-readings { width:100%;margin-top:8px;border-collapse:collapse;font-size:12.5px; }
++.lab-readings th { text-align:left;font-weight:500;color:var(--muted);white-space:nowrap;padding:3px 10px 3px 0;vertical-align:top;width:1%; }
++.lab-readings td { padding:3px 0;vertical-align:top;color:var(--written); }
++.lab-readings tr + tr { border-top:1px solid var(--line); }
+diff --git a/app/src/renderer/src/components/TranscriptLab.tsx b/app/src/renderer/src/components/TranscriptLab.tsx
+new file mode 100644
+index 00000000..2217afd4
+--- /dev/null
++++ b/app/src/renderer/src/components/TranscriptLab.tsx
+@@ -0,0 +1,139 @@
++// Transcript lab. Which version the transcript shows, the extra models' readings side
++// by side, and the person's fixes, which measure the models.
++import { Fragment, useCallback, useEffect, useMemo, useState, type SVGProps } from 'react'
++import { Check, Pencil, Play, Square, X } from './Icons'
++
++/** Compare's three columns, drawn like upstream's rounded set (its Icons.tsx has no Columns3). */
++function Columns3({ size = 16, ...props }: SVGProps<SVGSVGElement> & { size?: number }) {
++  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" data-icon="Columns3" {...props}>
++    <path d="M2.5 12C2.5 7.52166 2.5 5.28249 3.89124 3.89124C5.28249 2.5 7.52166 2.5 12 2.5C16.4783 2.5 18.7175 2.5 20.1088 3.89124C21.5 5.28249 21.5 7.52166 21.5 12C21.5 16.4783 21.5 18.7175 20.1088 20.1088C18.7175 21.5 16.4783 21.5 12 21.5C7.52166 21.5 5.28249 21.5 3.89124 20.1088C2.5 18.7175 2.5 16.4783 2.5 12Z" />
++    <path d="M9 2.5V21.5" /><path d="M15 2.5V21.5" />
++  </svg>
++}
++import type { LabScores, LabView, LabWindow } from '../../../shared/lab'
++import { align, keyOf, words } from '../../../shared/labCombine'
++import { clock } from '../../../shared/transcript'
++import './TranscriptLab.css'
++
++const LIVE = 'live', COMBINED = 'combined'
++
++/** the lab's view of a meeting, read again whenever the main process says it changed */
++export function useLab(id: string) {
++  const [enabled, setEnabled] = useState(false)
++  const [view, setView] = useState<LabView | null>(null)
++  useEffect(() => { void window.yogurt.lab.enabled().then(setEnabled) }, [])
++  const load = useCallback((active: () => boolean) => { void window.yogurt.lab.view(id).then((v) => { if (active()) setView(v) }) }, [id])
++  useEffect(() => {
++    if (!enabled) return
++    let active = true
++    setView(null)
++    load(() => active)
++    const off = window.yogurt.lab.onChanged((m) => { if (m === id) load(() => active) })
++    return () => { active = false; off() }
++  }, [enabled, id, load])
++  return { enabled, view }
++}
++
++const percent = (s?: { errors: number; words: number }) => (s && s.words ? `${((100 * s.errors) / s.words).toFixed(1)}%` : '')
++
++/** The bar over the transcript: the version shown, what the lab is doing, run and compare */
++export function LabBar({ id, view, comparing, onCompare }: { id: string; view: LabView | null; comparing: boolean; onCompare: (on: boolean) => void }) {
++  const [scores, setScores] = useState<LabScores>({})
++  // the scores move only when a run ends or a fix changes, not at each step of a run
++  const fixes = view?.windows.map((w) => w.fixed ?? '').join('\u0000') ?? ''
++  const state = view?.status.state
++  useEffect(() => { if (state !== 'running' && state !== 'queued') void window.yogurt.lab.scores().then(setScores) }, [state, fixes])
++  if (!view) return null
++  const st = view.status
++  const busy = st.state === 'running' || st.state === 'queued'
++  const versions = [{ id: LIVE, label: 'Live' }, ...(view.windows.some((w) => w.combined) ? [{ id: COMBINED, label: 'Combined' }] : []),
++    ...view.models.filter((m) => Object.keys(view.readings[m.id] ?? {}).length).map((m) => ({ id: m.id, label: m.label }))]
++  // the version shown is always on the list, even when its readings are gone, so another can be picked
++  if (!versions.some((v) => v.id === st.using)) versions.push({ id: st.using, label: st.using })
++  const label = (v: { id: string; label: string }) => (scores[v.id]?.words ? `${v.label} (${percent(scores[v.id])} errors)` : v.label)
++  return (
++    <div className="lab-bar" data-testid="lab-bar">
++      <select aria-label="Transcript version" value={st.using} disabled={busy || versions.length < 2} onChange={(e) => void window.yogurt.lab.use(id, e.target.value)} className="lab-select">
++        {versions.map((v) => <option key={v.id} value={v.id}>{label(v)}</option>)}
++      </select>
++      <span className="lab-status" aria-live="polite">
++        {st.state === 'queued' && 'Waiting to read again…'}
++        {st.state === 'running' && `Reading again: ${st.step ?? ''}…`}
++        {st.state === 'failed' && <span className="text-danger" title={st.error}>Lab: {st.error}</span>}
++      </span>
++      {busy
++        ? <button className="ghost-btn" onClick={() => void window.yogurt.lab.stop(id)} title="Stop the extra models on this meeting"><Square size={13} aria-hidden="true" />Stop</button>
++        : <button className="ghost-btn" onClick={() => void window.yogurt.lab.run(id)} title="Read the recording again with every model"><Play size={13} aria-hidden="true" />Run models</button>}
++      {view.windows.length > 0 && <button className="ghost-btn" aria-pressed={comparing} onClick={() => onCompare(!comparing)} title="Compare the models' readings"><Columns3 size={13} aria-hidden="true" />{comparing ? 'Transcript' : 'Compare'}</button>}
++    </div>
++  )
++}
++
++/** for each word of `text`, whether `other` has a different word (or none) there */
++function differs(text: string[], other: string[]): boolean[] {
++  const out = text.map(() => false)
++  for (const [x, y] of align(text, other)) if (x !== null && (y === null || keyOf(text[x]) !== keyOf(other[y]))) out[x] = true
++  return out
++}
++
++/** words with some of them marked */
++function Marked({ ws, marks, className, title }: { ws: string[]; marks: boolean[]; className: string; title?: string }) {
++  return <>{ws.map((w, i) => <Fragment key={i}>{i > 0 && ' '}{marks[i] ? <mark className={className} title={title}>{w}</mark> : w}</Fragment>)}</>
++}
++
++/** One stretch: the text shown with the words some model heard otherwise, the models' readings when opened, the person's fix */
++function Stretch({ id, w, view }: { id: string; w: LabWindow; view: LabView }) {
++  const [open, setOpen] = useState(false)
++  const [editing, setEditing] = useState<string | null>(null)
++  const shown = w.fixed ?? w.combined ?? w.texts.join(' ')
++  const rows = useMemo(() => [{ id: LIVE, label: 'Live', text: w.texts.join(' ') },
++    ...view.models.map((m) => ({ id: m.id, label: m.label, text: view.readings[m.id]?.[w.key] })).filter((r): r is { id: string; label: string; text: string } => r.text !== undefined)], [w, view])
++  const shownWords = useMemo(() => words(shown), [shown])
++  // a word is disputed when one of the models (live left out) heard something else there
++  const disputed = useMemo(() => {
++    const out = shownWords.map(() => false)
++    for (const r of rows) if (r.id !== LIVE) differs(shownWords, words(r.text)).forEach((d, i) => { if (d) out[i] = true })
++    return out
++  }, [rows, shownWords])
++  const count = disputed.filter(Boolean).length
++  const save = (text: string | null) => { void window.yogurt.lab.fix(id, w.key, text); setEditing(null) }
++  return (
++    <li className="lab-stretch" data-testid="lab-stretch">
++      <div className="lab-stretch-head">
++        <span className="lab-time">{clock(w.startMs)}</span>
++        <span className="lab-who">{w.track === 'me' ? 'You' : w.speaker || 'Them'}</span>
++        {w.language && <span className="lab-lang">{w.language}</span>}
++        {w.fixed && <span className="lab-fixed" title="Your text: the models are measured against it"><Check size={12} aria-hidden="true" />fixed</span>}
++        <span className="flex-1" />
++        <button className="ghost-btn !px-1.5" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? 'Hide models' : count ? `${count} disputed` : 'Models'}</button>
++        <button className="ghost-btn !px-1.5" onClick={() => setEditing(shown)} title="Write what was really said"><Pencil size={12} aria-hidden="true" />Fix</button>
++      </div>
++      {editing === null
++        ? <p className="lab-text">{w.fixed ? w.fixed : <Marked ws={shownWords} marks={disputed} className="lab-disputed" title="Some model heard something else here" />}</p>
++        : <div className="lab-edit">
++            <textarea value={editing} onChange={(e) => setEditing(e.target.value)} rows={Math.min(8, Math.ceil(editing.length / 70) + 1)} autoFocus />
++            <div className="flex gap-2">
++              <button className="ghost-btn" onClick={() => save(editing.trim() || null)}><Check size={13} aria-hidden="true" />Save</button>
++              {w.fixed && <button className="ghost-btn" onClick={() => save(null)}>Remove my fix</button>}
++              <button className="ghost-btn" onClick={() => setEditing(null)}><X size={13} aria-hidden="true" />Cancel</button>
++            </div>
++          </div>}
++      {open && <table className="lab-readings"><tbody>
++        {rows.map((r) => { const ws = words(r.text); return <tr key={r.id}>
++          <th scope="row">{r.label}</th>
++          <td><Marked ws={ws} marks={differs(ws, shownWords)} className="lab-diff" /></td>
++          <td><button className="ghost-btn !px-1" title="Use this reading as my fix" onClick={() => save(r.text)}>Use</button></td>
++        </tr> })}
++      </tbody></table>}
++    </li>
++  )
++}
++
++/** Every stretch, to compare and fix */
++export function LabCompare({ id, view }: { id: string; view: LabView }) {
++  return (
++    <ol className="lab-compare flex flex-1 flex-col gap-3 overflow-y-auto px-4 pb-4 pt-2 text-sm leading-[1.55]" data-testid="lab-compare">
++      {view.windows.map((w) => <Stretch key={w.key} id={id} w={w} view={view} />)}
++    </ol>
++  )
++}
+diff --git a/app/src/shared/lab.ts b/app/src/shared/lab.ts
+new file mode 100644
+index 00000000..e4efa9d9
+--- /dev/null
++++ b/app/src/shared/lab.ts
+@@ -0,0 +1,27 @@
++// Transcript lab, the shapes the window and the main process share.
++
++/** A place where the models' readings differ: each option is what some of them heard there (empty text: nothing) */
++export type LabChoice = { at: number; options: Array<{ text: string; models: string[]; weight: number }>; picked: number }
++
++/** A stretch of one speaker the extra models read, with what came of it */
++export type LabWindow = {
++  key: string; track: 'me' | 'them'; speaker: string | null; startMs: number; endMs: number; segmentIds: number[]
++  /** the live lines' text, as they were */
++  texts: string[]
++  language: string | null
++  combined: string | null
++  choices: LabChoice[]
++  /** the person's own text for this stretch: shown whatever the version, and the truth models are measured against */
++  fixed: string | null
++}
++
++export type LabStatus = { state: 'none' | 'queued' | 'running' | 'done' | 'failed'; step?: string; error?: string; updatedAt?: number
++  /** what the transcript shows: 'live', 'combined', or a model's id */
++  using: string }
++
++export type LabModelInfo = { id: string; label: string; combine: boolean }
++
++export type LabView = { status: LabStatus; windows: LabWindow[]; readings: Record<string, Record<string, string>>; models: LabModelInfo[] }
++
++/** each version's word errors against the person's fixes, over every meeting: errors / words heard in the fixed text */
++export type LabScores = Record<string, { errors: number; words: number }>
+diff --git a/app/src/shared/labCombine.ts b/app/src/shared/labCombine.ts
+new file mode 100644
+index 00000000..134fdccb
+--- /dev/null
++++ b/app/src/shared/labCombine.ts
+@@ -0,0 +1,125 @@
++// Transcript lab. Several speech models' readings of one stretch of speech, combined.
++
++/** One model's reading of a window. weight: how much its word counts in a vote (its measured accuracy, else 1) */
++export type Reading = { model: string; text: string; weight?: number }
++
++import type { LabChoice } from './lab'
++
++/** A place where the readings differ: each option is what some of the models heard there (empty: nothing) */
++export type Choice = LabChoice
++
++export type Combined = {
++  text: string
++  /** the places the models did not all agree, in order; `at` is the index of the choice's words in `words` */
++  choices: Choice[]
++  /** the combined words, a choice's picked option taking one place (possibly empty) */
++  words: string[]
++  /** share of the vote, over all places, that went to what was picked (1: every model heard the same) */
++  agreement: number
++}
++
++/** a word as it is compared: lower case, no punctuation around it (Qu'est-ce, qu'est-ce, "qu'est-ce" are one word) */
++export const keyOf = (w: string): string => w.normalize('NFKC').toLowerCase().replace(/’/g, "'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
++
++/** words to compare: punctuation on its own (– …) goes with the word before it */
++export function words(text: string): string[] {
++  const out: string[] = []
++  for (const w of text.split(/\s+/).filter(Boolean)) {
++    if (!keyOf(w) && out.length) out[out.length - 1] += ` ${w}`
++    else if (keyOf(w)) out.push(w)
++  }
++  return out
++}
++
++type Pair = [number | null, number | null]
++
++/** Levenshtein alignment of two word lists by key: index pairs, null where one side has no word */
++export function align(a: string[], b: string[]): Pair[] {
++  const ka = a.map(keyOf), kb = b.map(keyOf)
++  const n = a.length, m = b.length
++  const d: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1))
++  for (let i = 0; i <= n; i++) d[i][0] = i
++  for (let j = 0; j <= m; j++) d[0][j] = j
++  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (ka[i - 1] === kb[j - 1] ? 0 : 1))
++  const out: Pair[] = []
++  let i = n, j = m
++  while (i || j) {
++    if (i && j && d[i][j] === d[i - 1][j - 1] + (ka[i - 1] === kb[j - 1] ? 0 : 1)) { out.push([i - 1, j - 1]); i--; j-- }
++    else if (i && d[i][j] === d[i - 1][j] + 1) { out.push([i - 1, null]); i-- }
++    else { out.push([null, j - 1]); j-- }
++  }
++  return out.reverse()
++}
++
++/** words that differ between two lists (substitutions, insertions and deletions) */
++export const distance = (a: string[], b: string[]): number => align(a, b).filter(([x, y]) => x === null || y === null || keyOf(a[x]) !== keyOf(b[y])).length
++
++type Tally = Map<string, { text: string; models: string[]; weight: number; best: number }>
++const vote = (t: Tally, key: string, text: string, model: string, w: number) => {
++  const have = t.get(key)
++  if (!have) { t.set(key, { text, models: [model], weight: w, best: w }); return }
++  have.models.push(model); have.weight += w
++  // the words are written as the most trusted model that heard them wrote them
++  if (w > have.best) { have.text = text; have.best = w }
++}
++
++/**
++ * Pivot ROVER: every reading is aligned to the one closest to all the others, then each place is a weighted vote.
++ * Place 2k+1 is the pivot's word k; place 2k is what readings put before it (and 2n after the last word), mostly nothing.
++ * A tie goes to the pivot's own word, then to the reading listed first.
++ */
++export function combine(readings: Reading[], o: { terms?: string[] } = {}): Combined {
++  // a word that is one of the meeting's names or terms gets one more model's vote: the models that know it outvote one that
++  // heard an everyday word instead
++  const terms = new Set((o.terms ?? []).map(keyOf).filter(Boolean))
++  const rs = readings.map((r) => ({ ...r, w: words(r.text), weight: r.weight ?? 1 }))
++  if (!rs.length) return { text: '', choices: [], words: [], agreement: 1 }
++  let pivot = 0, best = Infinity
++  rs.forEach((r, i) => { const d = rs.reduce((s, o) => s + distance(r.w, o.w), 0); if (d < best) { best = d; pivot = i } })
++  const piv = rs[pivot].w
++  const places: Tally[] = Array.from({ length: 2 * piv.length + 1 }, () => new Map())
++  for (const r of rs) {
++    let pos = 0, pending: string[] = []
++    for (const [x, y] of align(piv, r.w)) {
++      if (x === null) { pending.push(r.w[y!]); continue }
++      vote(places[2 * pos], pending.map(keyOf).join(' '), pending.join(' '), r.model, r.weight); pending = []
++      vote(places[2 * pos + 1], y === null ? '' : keyOf(r.w[y]), y === null ? '' : r.w[y], r.model, r.weight)
++      pos++
++    }
++    vote(places[2 * pos], pending.map(keyOf).join(' '), pending.join(' '), r.model, r.weight)
++  }
++  const total = rs.reduce((s, r) => s + r.weight, 0)
++  const out: string[] = [], choices: Choice[] = []
++  let kept = 0
++  const bonus = total / rs.length
++  if (terms.size) for (const t of places) for (const [k, v] of t) if (k && k.split(' ').some((x) => terms.has(x))) v.weight += bonus
++  places.forEach((t, p) => {
++    const own = p % 2 ? keyOf(piv[(p - 1) / 2]) : ''
++    const opts = [...t.entries()].sort((a, b) => b[1].weight - a[1].weight || Number(b[0] === own) - Number(a[0] === own))
++    kept += Math.min(opts[0][1].weight, total)
++    if (opts.length > 1) choices.push({ at: out.length, options: opts.map(([, o]) => ({ text: o.text, models: o.models, weight: o.weight })), picked: 0 })
++    if (opts.length > 1 || opts[0][1].text) out.push(opts[0][1].text)
++  })
++  return { text: out.filter(Boolean).join(' '), choices, words: out, agreement: kept / (total * places.length) }
++}
++
++/**
++ * Minimum Bayes risk: the one whole reading that differs least from the others (each other's difference counted by
++ * that model's weight, per word it has). No stitching: whatever is picked was said that way by one model.
++ */
++export function pickBest(readings: Reading[]): number {
++  const ws = readings.map((r) => words(r.text))
++  let best = 0, score = Infinity
++  ws.forEach((a, i) => {
++    const s = ws.reduce((sum, b, j) => (j === i ? sum : sum + (readings[j].weight ?? 1) * distance(a, b) / Math.max(1, b.length)), 0)
++    if (s < score) { score = s; best = i }
++  })
++  return best
++}
++
++/** The combined text once some choices were settled otherwise (by the notes model, or the person): picks[i] for choices[i] */
++export function withPicks(c: Combined, picks: Map<number, number>): string {
++  const ws = [...c.words]
++  c.choices.forEach((ch, i) => { const p = picks.get(i); if (p !== undefined && ch.options[p]) ws[ch.at] = ch.options[p].text })
++  return ws.filter(Boolean).join(' ')
++}
+diff --git a/app/src/shared/types.ts b/app/src/shared/types.ts
+index 14538539..b81b704b 100644
+--- a/app/src/shared/types.ts
++++ b/app/src/shared/types.ts
+@@ -12,6 +12,7 @@ import type { CalEvent, CalendarSource, CalendarStatus } from '../main/calendar'
+ export type CalendarLinkInfo = { id: string; name: string; host: string }
+ import type { Access, PermissionKind, PermissionStatus } from '../main/permissions'
+ import type { Capabilities } from './platform'
++import type { LabScores, LabView } from './lab'
+ export type { Access, PermissionKind, PermissionStatus }
+ /** one first-run question: a permission, or open at login last */
+ export type OnboardingStep = { kind: PermissionKind; status: Access }
+@@ -136,6 +137,23 @@ export type YogurtApi = {
+     /** current unfinished words are replayed on subscribe, then updated live (text empty: the partial is over) */
+     onPartial(cb: (p: TranscriptPartial) => void): () => void
+   }
++  /** Transcript lab: extra speech models re-reading a meeting, their versions and the combined one */
++  lab: {
++    /** this computer has the lab set up (transcript-lab.json) */
++    enabled(): Promise<boolean>
++    view(meetingId: string): Promise<LabView | null>
++    /** every model on the meeting now (during a meeting: compared only, the transcript changes after) */
++    run(meetingId: string): Promise<boolean>
++    /** stops the meeting's run, or takes it off the queue */
++    stop(meetingId: string): Promise<void>
++    /** the transcript shows this version: 'live', 'combined' or a model's id */
++    use(meetingId: string, version: string): Promise<void>
++    /** the person's own text for a stretch (null: none) */
++    fix(meetingId: string, key: string, text: string | null): Promise<void>
++    scores(): Promise<LabScores>
++    /** the lab's results changed; transcript: the shown transcript changed too */
++    onChanged(cb: (meetingId: string, transcript: boolean) => void): () => void
++  }
+   /** the person's own notes and the enhanced notes written after the meeting (Markdown) */
+   notes: {
+     get(meetingId: string): Promise<NoteView>
+diff --git a/app/test/labCombine.test.ts b/app/test/labCombine.test.ts
+new file mode 100644
+index 00000000..d4a5d97d
+--- /dev/null
++++ b/app/test/labCombine.test.ts
+@@ -0,0 +1,92 @@
++// Transcript lab, combining several models' readings.
++import { describe, expect, it } from 'vitest'
++import { align, combine, distance, keyOf, withPicks, words } from '../src/shared/labCombine'
++
++describe('lab combine', () => {
++  it('compares words without case or punctuation around them', () => {
++    expect(keyOf('"Qu’est-ce,')).toBe("qu'est-ce")
++    expect(words('so — we go')).toEqual(['so —', 'we', 'go'])
++    expect(distance(words('Hello, world.'), words('hello world'))).toBe(0)
++  })
++
++  it('aligns insertions and deletions', () => {
++    expect(align(['a', 'b', 'c'], ['a', 'c'])).toEqual([[0, 0], [1, null], [2, 1]])
++    expect(align(['a', 'c'], ['a', 'b', 'c'])).toEqual([[0, 0], [null, 1], [1, 2]])
++  })
++
++  it('takes the majority word where one model misheard', () => {
++    const c = combine([
++      { model: 'a', text: 'we ship the remote control on Monday' },
++      { model: 'b', text: 'we ship the remote patrol on Monday' },
++      { model: 'c', text: 'we ship the remote control on Sunday' },
++    ])
++    expect(c.text).toBe('we ship the remote control on Monday')
++    expect(c.choices).toHaveLength(2)
++    expect(c.choices[0].options.map((o) => o.text)).toEqual(['control', 'patrol'])
++  })
++
++  it('drops a word only some models made up, keeps one most heard', () => {
++    expect(combine([
++      { model: 'a', text: 'thank you very much' },
++      { model: 'b', text: 'thank you so very much' },
++      { model: 'c', text: 'thank you very much' },
++    ]).text).toBe('thank you very much')
++    expect(combine([
++      { model: 'a', text: 'it is ready' },
++      { model: 'b', text: 'it is not ready' },
++      { model: 'c', text: 'it is not ready' },
++    ]).text).toBe('it is not ready')
++  })
++
++  it('lets the more trusted model win a split vote, written its way', () => {
++    const c = combine([
++      { model: 'weak', text: 'call Zoe tomorrow', weight: 0.6 },
++      { model: 'strong', text: 'call Zoé tomorrow.', weight: 0.9 },
++    ])
++    expect(c.text).toBe('call Zoé tomorrow.')
++  })
++
++  it('agrees fully when every model heard the same, and handles nothing heard', () => {
++    expect(combine([{ model: 'a', text: 'yes' }, { model: 'b', text: 'Yes.' }]).agreement).toBe(1)
++    expect(combine([]).text).toBe('')
++    expect(combine([{ model: 'a', text: '' }, { model: 'b', text: '' }]).text).toBe('')
++  })
++
++  it('applies picks made later', () => {
++    const c = combine([
++      { model: 'a', text: 'meet at Shape today' },
++      { model: 'b', text: 'meet at shape today' },
++      { model: 'c', text: 'meet at Chape today' },
++    ])
++    // Shape and shape are one word: two votes for it against one for Chape
++    expect(c.text).toBe('meet at Shape today')
++    expect(c.choices[0].options.map((o) => [o.text, o.models.length])).toEqual([['Shape', 2], ['Chape', 1]])
++    const d = combine([{ model: 'a', text: 'meet at Shape' }, { model: 'b', text: 'meet at Chape' }])
++    expect(withPicks(d, new Map([[0, 1]]))).toBe('meet at Chape')
++  })
++})
++
++describe('lab combine with the meeting names', () => {
++  it("lets the models that heard a meeting's name outvote everyday words", () => {
++    const rs = [
++      { model: 'a', text: 'ask Siobhan about it' },
++      { model: 'b', text: 'ask Shivon about it' },
++      { model: 'c', text: 'ask Chevonne about it' },
++    ]
++    expect(combine(rs).text).toBe('ask Siobhan about it') // no majority: the pivot's word
++    expect(combine([rs[1], rs[2], rs[0]], { terms: ['Siobhan'] }).text).toBe('ask Siobhan about it')
++    expect(combine([{ model: 'a', text: 'the shape of it' }, { model: 'b', text: 'the shape of it' }, { model: 'c', text: 'the Shape of it' }], { terms: ['Shape'] }).agreement).toBe(1)
++  })
++})
++
++describe('lab readings that count', () => {
++  it('leaves out a reading in another alphabet than the language', async () => {
++    const { inScript, readingsFor } = await import('../src/main/lab/index')
++    expect(inScript('ला ला', 'fr')).toBe(false)
++    expect(inScript("C'est l'IA, ok.", 'fr')).toBe(true)
++    expect(inScript('...', 'en')).toBe(true)
++    const got = new Map([['q', new Map([['k', { text: 'ला ला' }]])], ['c', new Map([['k', { text: 'La la la.' }]])]])
++    const models = [{ id: 'q', label: 'q', engine: 'transcribe' as const, path: '', takes: [] }, { id: 'c', label: 'c', engine: 'transcribe' as const, path: '', takes: [] }]
++    expect(readingsFor(models, 'k', 'fr', got).map((r) => r.model)).toEqual(['c'])
++  })
++})
+diff --git a/app/test/labE2E.test.ts b/app/test/labE2E.test.ts
+new file mode 100644
+index 00000000..52862cca
+--- /dev/null
++++ b/app/test/labE2E.test.ts
+@@ -0,0 +1,37 @@
++// Transcript lab end to end on this computer, opt-in (it runs the real models):
++//   LAB_E2E_USERDATA=<Yogurt's profile folder> LAB_E2E_DB=<copy of yogurt.db> LAB_E2E_MEETING=<id> npx vitest run test/labE2E.test.ts
++// Reads <profile>/transcript-lab.json and the meeting's recording there; changes only the database copy given.
++import { join } from 'node:path'
++import { describe, expect, it } from 'vitest'
++import { openStore } from '../src/main/store'
++import { labFile, readLab } from '../src/main/lab/config'
++import { createTranscriptLab } from '../src/main/lab/index'
++
++const db = process.env.LAB_E2E_DB, id = process.env.LAB_E2E_MEETING
++const userData = process.env.LAB_E2E_USERDATA ?? ''
++
++describe.skipIf(!db || !id || !userData)('lab end to end', () => {
++  it('reads a real meeting with every model, combines, shows it and goes back', async () => {
++    const store = openStore(db!)
++    const line = () => store.segments(id!).map((s) => `${s.track}@${s.startMs}: ${s.text}`)
++    const before = line()
++    const cfg = labFile(userData)
++    const lab = createTranscriptLab({ store, config: () => readLab(cfg), live: () => false, dirOf: (m) => join(userData, 'meetings', m),
++      exts: ['ogg', 'm4a', 'wav'], busy: () => false, changed: () => {}, log: (l) => console.log('lab:', l) })
++    const t0 = Date.now()
++    lab.run(id!)
++    while (!['done', 'failed'].includes(lab.view(id!).status.state)) await new Promise((r) => setTimeout(r, 500))
++    const v = lab.view(id!)
++    console.log(`${v.status.state}${v.status.error ? `: ${v.status.error}` : ''} in ${((Date.now() - t0) / 1000).toFixed(0)} s, showing ${v.status.using}`)
++    for (const w of v.windows) {
++      console.log(`\n[${w.key} ${w.language}] live: ${w.texts.join(' ')}`)
++      for (const m of v.models) if (v.readings[m.id]?.[w.key] !== undefined) console.log(`  ${m.id.padEnd(18)} ${v.readings[m.id][w.key]}`)
++      console.log(`  ${'COMBINED'.padEnd(18)} ${w.combined}`)
++    }
++    console.log('\nnow shown:\n' + line().join('\n'))
++    expect(v.status.state).toBe('done')
++    expect(v.status.using).toBe('combined')
++    lab.use(id!, 'live')
++    expect(line()).toEqual(before)
++  }, 900_000)
++})
+diff --git a/app/test/labRun.test.ts b/app/test/labRun.test.ts
+new file mode 100644
+index 00000000..ff43ad5d
+--- /dev/null
++++ b/app/test/labRun.test.ts
+@@ -0,0 +1,100 @@
++// Transcript lab runs, with the speech engines stood in for.
++import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { describe, expect, it, vi, beforeEach } from 'vitest'
++
++const engine = vi.hoisted(() => ({ fail: false, gate: null as null | Promise<void>, texts: new Map<string, string>() }))
++vi.mock('../src/main/lab/engines', async (orig) => {
++  const real = await orig<typeof import('../src/main/lab/engines')>()
++  return {
++    ...real,
++    decodeTrack: async () => new Float32Array(16000 * 20),
++    runModel: async (_c: unknown, m: { id: string }, files: string[]) => {
++      if (engine.gate) await engine.gate
++      if (engine.fail) throw new Error('model crashed')
++      return new Map(files.map((f) => [f, { text: engine.texts.get(m.id) ?? 'we ship the remote control on Monday', ...(m.id === 'q' ? { language: 'en' } : {}) }]))
++    },
++  }
++})
++import { openStore } from '../src/main/store'
++import { createTranscriptLab } from '../src/main/lab/index'
++import type { LabConfig } from '../src/main/lab/config'
++
++const cfg: LabConfig = { ffmpeg: 'ffmpeg', engines: { transcribe: 'x' }, languages: ['en'], auto: true, mode: 'vote', models: [
++  { id: 'q', label: 'Q', engine: 'transcribe', path: 'q', takes: [], detects: true },
++  { id: 'a', label: 'A', engine: 'transcribe', path: 'a', takes: ['language'] },
++  { id: 'b', label: 'B', engine: 'transcribe', path: 'b', takes: ['language'] },
++] }
++
++function setup(o: { live?: boolean; config?: () => LabConfig | null } = {}) {
++  const dir = mkdtempSync(join(tmpdir(), 'yogurt-labrun-'))
++  const store = openStore(join(dir, 'y.db'))
++  const ids = ['m1', 'm2'].map((title) => {
++    const m = store.createMeeting({ title, startedAt: 1, endedAt: 2, eventId: null, app: null, attendees: [], state: 'done' })
++    mkdirSync(join(dir, m.id)); writeFileSync(join(dir, m.id, 'me.wav'), '')
++    store.addSegments([{ meetingId: m.id, track: 'me', startMs: 1000, endMs: 4000, text: 'we ship the remote patrol on Monday', speaker: 'me' }])
++    return m.id
++  })
++  let live = o.live ?? false
++  const lab = createTranscriptLab({ store, config: o.config ?? (() => cfg), dirOf: (id) => join(dir, id), exts: ['wav'], busy: () => false, live: () => live, changed: () => {}, log: () => {} })
++  const done = async (id: string) => { while (!['done', 'failed'].includes(lab.view(id).status.state)) await new Promise((r) => setTimeout(r, 5)) }
++  return { store, lab, ids, done, setLive: (v: boolean) => { live = v } }
++}
++const text = (store: ReturnType<typeof openStore>, id: string) => store.segments(id).map((s) => s.text).join(' | ')
++
++describe('lab runs', () => {
++  beforeEach(() => { engine.fail = false; engine.gate = null; engine.texts.clear() })
++
++  it('combines and replaces the transcript once done', async () => {
++    const { store, lab, ids, done } = setup()
++    lab.run(ids[0]); await done(ids[0])
++    expect(lab.view(ids[0]).status).toMatchObject({ state: 'done', using: 'combined' })
++    expect(text(store, ids[0])).toBe('we ship the remote control on Monday')
++  })
++
++  it('does not replace the transcript of a meeting still going; the run after it does', async () => {
++    const { store, lab, ids, done, setLive } = setup({ live: true })
++    lab.run(ids[0]); await done(ids[0])
++    expect(lab.view(ids[0]).status).toMatchObject({ state: 'done', using: 'live' })
++    expect(text(store, ids[0])).toBe('we ship the remote patrol on Monday')
++    setLive(false)
++    await lab.finished(ids[0]); await new Promise((r) => setTimeout(r, 5)); await done(ids[0])
++    expect(text(store, ids[0])).toBe('we ship the remote control on Monday')
++  })
++
++  it("stops only the meeting asked for, and takes a queued one off the queue", async () => {
++    let open!: () => void
++    engine.gate = new Promise((r) => { open = r })
++    const { lab, ids, done } = setup()
++    lab.run(ids[0]); lab.run(ids[1])
++    expect(lab.view(ids[1]).status.state).toBe('queued')
++    lab.stop(ids[1])
++    expect(lab.view(ids[1]).status).toMatchObject({ state: 'failed', error: 'stopped' })
++    open(); await done(ids[0])
++    expect(lab.view(ids[0]).status.state).toBe('done')
++    expect(lab.view(ids[1]).status.state).toBe('failed')
++  })
++
++  it('keeps the last combined transcript when a new run fails', async () => {
++    const { store, lab, ids, done } = setup()
++    lab.run(ids[0]); await done(ids[0])
++    engine.fail = true
++    lab.run(ids[0]); await done(ids[0])
++    expect(lab.view(ids[0]).status).toMatchObject({ state: 'failed', using: 'combined' })
++    expect(lab.view(ids[0]).windows[0].combined).toBe('we ship the remote control on Monday')
++    lab.use(ids[0], 'live')
++    expect(text(store, ids[0])).toBe('we ship the remote patrol on Monday')
++  })
++
++  it('says why when the setup is gone by the time the run starts, rather than waiting forever', async () => {
++    let c: LabConfig | null = cfg
++    const { lab, ids, done } = setup({ config: () => c })
++    let open!: () => void
++    engine.gate = new Promise((r) => { open = r })
++    lab.run(ids[0]); lab.run(ids[1])
++    c = null; open()
++    await done(ids[0]); await done(ids[1])
++    expect(lab.view(ids[1]).status.state).toBe('failed')
++  })
++})
+diff --git a/app/test/labStore.test.ts b/app/test/labStore.test.ts
+new file mode 100644
+index 00000000..00f17b70
+--- /dev/null
++++ b/app/test/labStore.test.ts
+@@ -0,0 +1,77 @@
++// Transcript lab, switching the transcript between versions and back.
++import { mkdtempSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { describe, expect, it } from 'vitest'
++import { openStore } from '../src/main/store'
++import { createLabStore } from '../src/main/lab/labStore'
++import { windowsOf } from '../src/main/lab/windows'
++
++function setup() {
++  const store = openStore(join(mkdtempSync(join(tmpdir(), 'yogurt-lab-')), 'y.db'))
++  const m = store.createMeeting({ title: 'Plan', startedAt: 1, endedAt: 2, eventId: null, app: null, attendees: [], state: 'done' })
++  store.addSegments([
++    { meetingId: m.id, track: 'me', startMs: 0, endMs: 3000, text: 'we ship the remote', speaker: 'me' },
++    { meetingId: m.id, track: 'me', startMs: 3200, endMs: 6000, text: 'patrol on Monday uh', speaker: 'me' },
++    { meetingId: m.id, track: 'me', startMs: 6100, endMs: 7000, text: 'uh', speaker: 'me' },
++    { meetingId: m.id, track: 'them', startMs: 1000, endMs: 2000, text: 'echo of me', speaker: null, hidden: true },
++    { meetingId: m.id, track: 'them', startMs: 8000, endMs: 9000, text: 'sounds good', speaker: 'Ann' },
++  ])
++  const lab = createLabStore(store)
++  const ws = windowsOf(lab.liveSegments(m.id))
++  lab.saveWindows(m.id, ws.map((w) => ({ ...w, language: 'en' })))
++  lab.saveCombined(m.id, 'me:0', 'we ship the remote control on Monday', [])
++  lab.saveCombined(m.id, 'them:8000', 'Sounds good.', [])
++  lab.saveReadings(m.id, 'qwen', new Map([['me:0', { text: 'We ship the remote control on Monday.' }], ['them:8000', { text: 'Sounds good.' }]]))
++  return { store, lab, id: m.id }
++}
++const shown = (store: ReturnType<typeof openStore>, id: string) => store.segments(id).map((s) => `${s.track}@${s.startMs}:${s.text}`)
++
++describe('lab store', () => {
++  it('shows the combined transcript over the live lines, keeping times, speakers and hidden echoes', () => {
++    const { store, lab, id } = setup()
++    lab.use(id, 'combined')
++    expect(shown(store, id)).toEqual(['me@0:we ship the remote', 'me@3200:control on Monday', 'them@8000:Sounds good.'])
++    expect(store.segments(id, { hidden: true }).find((s) => s.hidden)?.text).toBe('echo of me')
++    expect(store.segments(id).find((s) => s.track === 'them')?.speaker).toBe('Ann')
++    expect(lab.status(id).using).toBe('combined')
++    // search follows the shown text
++    expect(store.search('control', 5).length).toBe(1)
++  })
++
++  it('goes back to the live lines exactly, the removed one too, and on to a model', () => {
++    const { store, lab, id } = setup()
++    const before = shown(store, id)
++    lab.use(id, 'combined')
++    lab.use(id, 'live')
++    expect(shown(store, id)).toEqual(before)
++    lab.use(id, 'qwen')
++    expect(shown(store, id)[1]).toBe('me@3200:control on Monday.')
++    lab.use(id, 'live')
++    expect(shown(store, id)).toEqual(before)
++  })
++
++  it('keeps switching after several lines of one stretch were removed and put back', () => {
++    const { store, lab, id } = setup()
++    const before = shown(store, id)
++    lab.saveCombined(id, 'me:0', 'we ship the remote', [])
++    for (let i = 0; i < 3; i++) {
++      lab.use(id, 'combined')
++      expect(shown(store, id).filter((l) => l.startsWith('me'))).toEqual(['me@0:we ship the remote'])
++      lab.use(id, 'live')
++      expect(shown(store, id)).toEqual(before)
++    }
++  })
++
++  it("keeps the person's fix whatever version is shown, and over a new run", () => {
++    const { store, lab, id } = setup()
++    lab.fix(id, 'them:8000', 'Sounds great.')
++    lab.use(id, 'combined')
++    expect(shown(store, id).at(-1)).toBe('them@8000:Sounds great.')
++    // a new run's stretches are built from the live text, and the fix stays with its stretch
++    const ws = windowsOf(lab.liveSegments(id))
++    expect(ws.find((w) => w.key === 'me:0')?.texts).toEqual(['we ship the remote', 'patrol on Monday uh', 'uh'])
++    lab.saveWindows(id, ws.map((w) => ({ ...w, language: 'en' })))
++    expect(lab.windows(id).find((w) => w.key === 'them:8000')?.fixed).toBe('Sounds great.')
++  })
++})
+diff --git a/app/test/labWindows.test.ts b/app/test/labWindows.test.ts
+new file mode 100644
+index 00000000..62b52785
+--- /dev/null
++++ b/app/test/labWindows.test.ts
+@@ -0,0 +1,34 @@
++// Transcript lab, the stretches the extra models read.
++import { describe, expect, it } from 'vitest'
++import type { Segment } from '../src/main/store'
++import { splitBack, windowsOf } from '../src/main/lab/windows'
++
++let n = 0
++const seg = (track: 'me' | 'them', startMs: number, endMs: number, text: string, o: Partial<Segment> = {}): Segment =>
++  ({ id: ++n, meetingId: 'm', track, startMs, endMs, text, speaker: track === 'me' ? 'me' : null, ...o })
++
++describe('lab windows', () => {
++  it('joins consecutive lines of one speaker, splits on pauses, speakers and length', () => {
++    const ws = windowsOf([
++      seg('me', 0, 4000, 'one'), seg('me', 4500, 9000, 'two'),
++      seg('me', 12_000, 15_000, 'after a pause'),
++      seg('them', 1000, 3000, 'Ann', { speaker: 'Ann' }), seg('them', 3500, 5000, 'Bob', { speaker: 'Bob' }),
++      seg('me', 15_500, 44_000, 'too long to join'),
++    ])
++    expect(ws.map((w) => [w.track, w.texts.join('|')])).toEqual([
++      ['me', 'one|two'], ['them', 'Ann'], ['them', 'Bob'], ['me', 'after a pause'], ['me', 'too long to join'],
++    ])
++    expect(ws[0].key).toBe('me:0')
++  })
++
++  it('leaves hidden echo lines out', () => {
++    expect(windowsOf([seg('me', 0, 1000, 'echo', { hidden: true }), seg('me', 1200, 2000, 'mine')]).map((w) => w.texts)).toEqual([['mine']])
++  })
++
++  it('shares a new text out over the lines as the live text was', () => {
++    expect(splitBack('we ship the remote control on Monday morning', ['we ship the remote', 'patrol on Monday'])).toEqual(['we ship the remote', 'control on Monday morning'])
++    expect(splitBack('so first then', ['first', 'then'])).toEqual(['so first', 'then'])
++    expect(splitBack('all of it', ['', ''])).toEqual(['all of it', ''])
++    expect(splitBack('kept', ['dropped words here', 'kept'])).toEqual(['', 'kept'])
++  })
++})
+diff --git a/docs/transcript-lab.md b/docs/transcript-lab.md
+new file mode 100644
+index 00000000..30737409
+--- /dev/null
++++ b/docs/transcript-lab.md
+@@ -0,0 +1,92 @@
++# Transcript lab (optional, local)
++
++For computers with memory and graphics to spare: after each meeting, extra open speech models read the recording again
++and vote word by word. The combined transcript replaces the live one. The live lines and each model's reading are kept,
++and any of them can be shown instead. It costs more computation, after the meeting. Nothing changes during the call, and
++nothing leaves the computer.
++
++It is off unless the profile folder holds a `transcript-lab.json` (Windows `%APPDATA%\Yogurt`, Mac
++`~/Library/Application Support/Yogurt`). Yogurt doesn't download anything for it. You install the engines and the models.
++
++## What it does
++
++- **Stretches.** The meeting's saved lines are grouped into stretches of one speaker, up to 30 s each. Every model reads
++  the same stretches.
++- **Language.** A model that reports the language it heard (Qwen3-ASR) goes first. Each stretch is then read in that
++  language by the other models set up for it, so a meeting in English and French works stretch by stretch.
++- **Names and terms.** The meeting's attendees, their companies and the jargon list from Settings go to the models that
++  take a vocabulary or context. In the vote, a word matching one of them gets one more vote.
++- **Combining.** A pivot ROVER vote with equal votes. A reading in another alphabet than its language is left out.
++  Yogurt's usual name respelling then runs on the result.
++- **Replacing.** The combined text is shared back over the live lines, so times, speakers and hidden echoes stay.
++- **In the transcript panel:**
++  - a version picker (Live, Combined, each model);
++  - Run models / Stop;
++  - Compare: each stretch with its disputed words, every model's reading with its differences, and Fix.
++- **Fixes.** A fix is your own text for a stretch. It is shown whatever the version, and it measures every model: the
++  picker shows each version's error rate on your own meetings.
++
++## Measured
++
++Word error rate on meeting speech: AMI headset recordings in English, 20 minutes; SUMM-RE in French, 12 minutes from a
++single meeting, so the French figures are indicative. Compute is in seconds per second of audio on a Ryzen AI Max+ 395
++(Radeon 8060S, Vulkan), model loading included.
++
++| | English | Compute | French | Compute |
++|---|---|---|---|---|
++| Live transcript (whisper large-v3-turbo q5) | 21.3% | 0.11 | 14.8% | 0.12 |
++| Qwen3-ASR 1.7B alone | 14.3% | 0.14 | 7.7% | 0.16 |
++| **Qwen3-ASR + Cohere Transcribe + Parakeet v3** | **12.0%** | **0.19** | | |
++| Qwen3-ASR + Parakeet v3 + Granite Speech 4.1 | 11.3% | 0.35 | | |
++| **Qwen3-ASR + Nemotron 3.5 Transcribe + Canary 1B v2** | | | **7.0%** | **0.30** |
++
++The sets were chosen by scoring every combination of nine models for errors against compute. Rankings held when the
++material was split in two halves. Two findings:
++
++- **A strong model alone gets most of the gain.** Three models of different families get a little more.
++- **More is not better.** Weak voters outvote a strong one: five models in French gave 12.8%. The best single model in
++  both languages, Nemotron 3.5, adds nothing to the English set for its cost.
++
++A language model settling the disputed words (Gemma 4 26B) did not lower errors either, so it is not part of the lab.
++
++## Setup
++
++1. **Engines.** Build them from source:
++   - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT) runs Whisper, Qwen3-ASR, Cohere, Parakeet,
++     Canary and Granite;
++   - [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) (Apache-2.0) runs Nemotron 3.5 Transcribe.
++2. **Models.** Download the GGUF files of the models you want. Check each one's SHA-256 against the one its Hugging Face
++   page lists.
++3. **ffmpeg.** It decodes the recordings.
++4. **Config.** Write `transcript-lab.json`:
++
++```json
++{
++  "ffmpeg": "/path/to/ffmpeg",
++  "engines": { "transcribe": "/path/to/transcribe-cli", "nemo": "/path/to/nemo-speech" },
++  "languages": ["en", "fr"],
++  "auto": true,
++  "mode": "vote",
++  "models": [
++    { "id": "qwen3-asr-1.7b", "label": "Qwen3-ASR 1.7B", "engine": "transcribe", "detects": true, "languages": ["en", "fr"],
++      "path": "/models/Qwen3-ASR-1.7B-F16.gguf", "takes": ["vocabulary", "context"] },
++    { "id": "cohere-transcribe", "label": "Cohere Transcribe", "engine": "transcribe", "languages": ["en"],
++      "path": "/models/cohere-transcribe-03-2026-F16.gguf", "takes": ["language"] },
++    { "id": "parakeet-v3", "label": "Parakeet v3", "engine": "transcribe", "languages": ["en"],
++      "path": "/models/parakeet-tdt-0.6b-v3-F16.gguf", "takes": [] },
++    { "id": "nemotron-3.5", "label": "Nemotron 3.5 Transcribe", "engine": "nemo", "languages": ["fr"],
++      "path": "/models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-IQ4_NL.gguf", "takes": ["language"] },
++    { "id": "canary-1b-v2", "label": "Canary 1B v2", "engine": "transcribe", "languages": ["fr"],
++      "path": "/models/canary-1b-v2-F16.gguf", "takes": ["language"] }
++  ]
++}
++```
++
++Notes on the fields:
++- **`takes`** is what a model is told besides the audio: `language`, `vocabulary`, `context`.
++- **`languages`** limits a model to the stretches heard in those languages.
++- **`mode`** is `vote`, `pick` (the one reading closest to the others) or `best` (the highest `weight`). Give one mode,
++  or one per language: `{"en": "vote", "fr": "best"}`.
++- **`combine: false`** runs a model to compare only, outside the vote.
++- **`auto: false`** reads meetings again only on Run models.
++- **A broken file** turns the lab off, and the log says why.
+-- 
+2.55.0.windows.3
+

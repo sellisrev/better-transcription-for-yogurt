@@ -1,0 +1,23 @@
+{
+  "_about": "Model paths are relative to the models folder; tools/write-config.ps1 makes them absolute. English: Qwen3-ASR + Cohere + Parakeet (12.0% word errors, 0.19 s of compute per s of audio). French: Qwen3-ASR + Nemotron + Canary (7.0%, 0.30). More accurate English at about twice the compute: Granite in place of Cohere (11.3%, 0.35).",
+  "ffmpeg": "ffmpeg",
+  "engines": {
+    "transcribe": "transcribe-cli",
+    "nemo": "nemo-speech"
+  },
+  "languages": ["en", "fr"],
+  "auto": true,
+  "mode": "vote",
+  "models": [
+    { "id": "qwen3-asr-1.7b", "label": "Qwen3-ASR 1.7B", "engine": "transcribe", "detects": true, "languages": ["en", "fr"],
+      "path": "Qwen3-ASR-1.7B-gguf/Qwen3-ASR-1.7B-F16.gguf", "takes": ["vocabulary", "context"] },
+    { "id": "cohere-transcribe", "label": "Cohere Transcribe", "engine": "transcribe", "languages": ["en"],
+      "path": "cohere-transcribe-03-2026-gguf/cohere-transcribe-03-2026-F16.gguf", "takes": ["language"] },
+    { "id": "parakeet-v3", "label": "Parakeet v3", "engine": "transcribe", "languages": ["en"],
+      "path": "parakeet-tdt-0.6b-v3-gguf/parakeet-tdt-0.6b-v3-F16.gguf", "takes": [] },
+    { "id": "nemotron-3.5", "label": "Nemotron 3.5 Transcribe", "engine": "nemo", "languages": ["fr"],
+      "path": "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-IQ4_NL.gguf", "takes": ["language"] },
+    { "id": "canary-1b-v2", "label": "Canary 1B v2", "engine": "transcribe", "languages": ["fr"],
+      "path": "canary-1b-v2-gguf/canary-1b-v2-F16.gguf", "takes": ["language"] }
+  ]
+}
