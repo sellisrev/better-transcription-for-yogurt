@@ -38,6 +38,11 @@ if (-not $SkipTests) {
   Run 'typecheck' "cd /d `"$Worktree`" && corepack pnpm -C app run typecheck"
 }
 
+# the patch is public: it carries this repo's own (noreply) identity, never the author of the Yogurt clone it came from
+$name = (cmd /c "git -C `"$repo`" config user.name").Trim(); $email = (cmd /c "git -C `"$repo`" config user.email").Trim()
+if (-not $email -or $email -notmatch 'noreply') { throw "set a noreply git identity in $repo first (git config user.email ...@users.noreply.github.com)" }
+cmd /c "git -C `"$Worktree`" -c user.name=`"$name`" -c user.email=$email commit -q --amend --no-edit --reset-author"
+if ($LASTEXITCODE) { throw 'could not set the patch author' }
 cmd /c "git -C `"$Worktree`" format-patch -1 HEAD --stdout > `"$patch`""
 if ($LASTEXITCODE) { throw 'format-patch failed' }
 (cmd /c "git -C `"$Worktree`" rev-parse HEAD~1").Trim() | Out-File -Encoding ascii (Join-Path $repo 'patch\BASE')
